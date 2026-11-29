@@ -26,6 +26,7 @@ import { paymentWebhookRouter } from './modules/payments/payments.webhook';
 import { complianceRouter } from './modules/compliance/compliance.routes';
 import { announcementRouter } from './modules/announcements/announcements.routes';
 import { subscriptionRouter } from './modules/subscription/subscription.routes';
+import { adsRouter } from './modules/ads/ads.routes';
 import { mediaRouter } from './modules/media/media.routes';
 import { collectionsRouter } from './modules/collections/collections.routes';
 import { returnsRouter } from './modules/returns/returns.routes';
@@ -114,6 +115,7 @@ export function createApp() {
   app.use('/api/v1/payments/webhook', paymentWebhookRouter); // before paymentRouter: no login, signature instead
   app.use('/api/v1/payments', paymentRouter);
   app.use('/api/v1/media', mediaRouter);
+  app.use('/api/v1/ads', adsRouter);                                      // advertisement banners
   app.use('/api/v1/subscription', subscriptionRouter);
   app.use('/api/v1/announcements', announcementRouter);
   app.use('/api/v1/compliance', complianceRouter);

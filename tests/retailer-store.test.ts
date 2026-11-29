@@ -489,3 +489,49 @@ describe('offer banner pictures', () => {
     await request(app).post(`/api/v1/store/offers/${o.id}/image`).set(auth(other.token)).set('Content-Type', 'image/png').send(png).expect(404);
   });
 });
+
+describe('advertisement banners', () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const upload = (token: string, id: number) => request(app).post(`/api/v1/ads/${id}/image`).set(auth(token)).set('Content-Type', 'image/png').send(png);
+
+  it('runs a company banner and a paid retailer banner through approval, targeting and counts', async () => {
+    const a = await admin(); const d = await distributor(); const r = await liveRetailer(a, d);
+    const c = await customer({ pincode: '135001' });
+    const live = async (position = 'home') => (await request(app).get('/api/v1/ads/live').query({ position }).set(auth(c.token)).expect(200)).body.banners;
+
+    const own = (await request(app).post('/api/v1/ads').set(auth(a)).send({ title: 'Diwali', category: 'festival' }).expect(201)).body;
+    expect(await live()).toEqual([]);                       // no picture yet
+    await upload(a, own.id).expect(201);
+    expect((await live()).map((x: any) => x.title)).toEqual(['Diwali']);
+    expect(await live('store')).toEqual([]);
+
+    // paid banners are off until the admin adds a plan
+    expect((await request(app).post('/api/v1/ads').set(auth(r.token)).send({ title: 'My sale' })).status).toBe(400);
+    const plan = (await request(app).post('/api/v1/ads/plans').set(auth(a)).send({ name: 'Week', days: 7, price: '199' }).expect(201)).body;
+    await request(app).post('/api/v1/ads/plans').set(auth(r.token)).send({ name: 'Free', days: 7, price: '1' }).expect(403);
+    const mineAd = (await request(app).post('/api/v1/ads').set(auth(r.token)).send({ title: 'My sale', plan_id: plan.id, pincodes: '1350' }).expect(201)).body;
+    expect(mineAd).toMatchObject({ status: 'draft', price: '199.00', days: 7 });
+    expect((await request(app).post(`/api/v1/ads/${mineAd.id}/payment`).set(auth(r.token)).send({ reference: 'UTR12345' })).status).toBe(409);
+    await upload(r.token, mineAd.id).expect(201);
+    await request(app).post(`/api/v1/ads/${mineAd.id}/payment`).set(auth(r.token)).send({ reference: 'UTR12345' }).expect(200);
+    await request(app).post(`/api/v1/ads/${mineAd.id}/approve`).set(auth(r.token)).send({}).expect(403);
+    expect((await live()).length).toBe(1);
+    const ok = (await request(app).post(`/api/v1/ads/${mineAd.id}/approve`).set(auth(a)).send({}).expect(200)).body;
+    expect(ok.status).toBe('approved');
+    expect((Date.parse(ok.ends_on) - Date.parse(ok.starts_on)) / 86400000).toBe(6);
+    expect((await live()).map((x: any) => x.title)).toEqual(['My sale', 'Diwali']);   // paid first
+
+    // another pincode does not see the targeted banner
+    const far = await customer({ pincode: '400001' });
+    expect((await request(app).get('/api/v1/ads/live').set(auth(far.token))).body.banners.map((x: any) => x.title)).toEqual(['Diwali']);
+
+    await request(app).post(`/api/v1/ads/${mineAd.id}/click`).set(auth(c.token)).expect(200);
+    const list = (await request(app).get('/api/v1/ads').set(auth(r.token))).body.banners;
+    expect(list).toHaveLength(1);
+    expect(list[0].clicks).toBe(1);
+    expect(list[0].views).toBeGreaterThan(0);
+    await request(app).delete(`/api/v1/ads/${mineAd.id}`).set(auth(r.token)).expect(409);
+    await request(app).post(`/api/v1/ads/${mineAd.id}/pause`).set(auth(a)).send({}).expect(200);
+    expect((await live()).map((x: any) => x.title)).toEqual(['Diwali']);
+  });
+});
