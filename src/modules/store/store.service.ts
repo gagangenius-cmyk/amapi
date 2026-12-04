@@ -63,7 +63,7 @@ export function distanceKm(lat1: number, lng1: number, lat2: number, lng2: numbe
 /** How a store looks to a customer (never the UPI id's owner details beyond what is needed to pay, and never the retailer's cost). */
 export function presentStore(s: any, opts: { distance?: number | null; live?: boolean } = {}) {
   return {
-    id: s.retailer_id, code: s.code, name: s.name, description: s.description, phone: s.phone, address: s.address, pincode: s.pincode,
+    id: s.retailer_id, code: s.code, name: s.name, description: s.description, photo_url: s.photo_key ? `/api/v1/media/${s.photo_key}` : null, phone: s.phone, address: s.address, pincode: s.pincode,
     lat: s.lat == null ? null : Number(s.lat), lng: s.lng == null ? null : Number(s.lng),
     whatsapp_url: s.whatsapp_url, facebook_url: s.facebook_url, instagram_url: s.instagram_url, youtube_url: s.youtube_url,
     open_now: openNow(s), opens_at: s.opens_at ? String(s.opens_at).slice(0, 5) : null, closes_at: s.closes_at ? String(s.closes_at).slice(0, 5) : null,

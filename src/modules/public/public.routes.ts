@@ -56,5 +56,5 @@ publicRouter.get('/store/:code', asyncHandler(async (req, res) => {
   const s = code ? await q1<any>(pool, 'SELECT * FROM retailer_stores WHERE code = ?', [code]) : null;
   if (!s || !(await storeLive(pool, s))) { res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Store not found' } }); return; }
   const st = presentStore(s);
-  res.json({ store: { code: s.code, name: st.name, address: st.address, pincode: st.pincode, open_now: st.open_now, opens_at: st.opens_at, closes_at: st.closes_at, delivery_enabled: st.delivery_enabled }, get_the_app: storeQrText(s.code), play_store_url: PLAY_STORE_URL });
+  res.json({ store: { code: s.code, name: st.name, photo_url: st.photo_url, address: st.address, pincode: st.pincode, open_now: st.open_now, opens_at: st.opens_at, closes_at: st.closes_at, delivery_enabled: st.delivery_enabled }, get_the_app: storeQrText(s.code), play_store_url: PLAY_STORE_URL });
 }));

@@ -4,7 +4,6 @@ import { z } from 'zod';
 import { Conn, exec, pool, q, q1, withTx } from '../../db/pool';
 import { authenticate, requireRole } from '../../middleware/auth';
 import { notifyUsers } from '../../services/notify';
-import { EXT, sniffImage, storage } from '../../services/storage';
 import { audit } from '../../utils/audit';
 import { AppError, asyncHandler, notFound } from '../../utils/errors';
 import { idParam } from '../../utils/http';
@@ -13,6 +12,7 @@ import { storefrontProducts } from '../catalog/catalog.routes';
 import { storeAccess } from '../retailers/access';
 import { addStoreCustomer, ensureStore, money, presentOrder, presentProduct, presentStore, storeLive, storeQrText, todayIst } from './store.service';
 import { occasionsRouter } from './occasions';
+import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, removeProductPhoto, removeShopPhoto, setOfferImage, setShopPhoto } from './photos';
 import { upiUri } from '../subscription/subscription.service';
 import { networkRetailerRouter } from '../network/network.routes';
 import { accrueIfDue, announceAccrual, applyRefund } from '../network/network.service';
@@ -106,19 +106,10 @@ storeRouter.get('/dashboard', asyncHandler(async (req, res) => {
 // ---------------------------------------------------------------------------------------------
 // Products
 // ---------------------------------------------------------------------------------------------
-const MAX_PHOTOS = 5;
-const photoUrl = (key: string) => `/api/v1/media/${key}`;
 /** The product, with its photos (the first is the cover, and is also `image_url`). */
 async function withPhotos(rows: any[]) {
-  const ids = rows.map((r) => r.id);
-  const imgs = ids.length ? await q<any>(pool, 'SELECT id, product_id, file_key FROM store_product_images WHERE product_id IN (?) ORDER BY position, id', [ids]) : [];
-  return rows.map((r) => ({ ...presentProduct(r), cost: r.cost_paise == null ? null : money(r.cost_paise), images: imgs.filter((i) => i.product_id === r.id).map((i) => ({ id: i.id, url: photoUrl(i.file_key) })) }));
-}
-/** Keeps `image_url` pointing at the cover photo. */
-async function syncCover(productId: number) {
-  const first = await q1<any>(pool, 'SELECT file_key FROM store_product_images WHERE product_id = ? ORDER BY position, id LIMIT 1', [productId]);
-  if (first) await exec(pool, 'UPDATE store_products SET image_url = ? WHERE id = ?', [photoUrl(first.file_key), productId]);
-  else await exec(pool, "UPDATE store_products SET image_url = NULL WHERE id = ? AND image_url LIKE '/api/v1/media/%'", [productId]);
+  const imgs = await productImages(rows.map((r) => r.id));
+  return rows.map((r) => ({ ...presentProduct(r), cost: r.cost_paise == null ? null : money(r.cost_paise), images: imgs.filter((i) => i.product_id === r.id).map((i) => ({ id: i.id, url: mediaPath(i.file_key)! })) }));
 }
 const productBody = z.object({
   name: z.string().trim().min(1).max(190), description: optText(1000), brand: optText(80), category: optText(80), sub_category: optText(80), unit: z.string().trim().min(1).max(20).default('pcs'),
@@ -177,43 +168,26 @@ storeRouter.put('/products/:id', asyncHandler(async (req, res) => {
   res.json((await withPhotos([fresh]))[0]);
 }));
 
-// Photos: the raw image bytes are the request body (JPEG, PNG or WebP, up to 4 MB, 5 per product).
-const rawImage = express.raw({ type: ['image/*', 'application/octet-stream'], limit: '4mb' });
-
+// Photos: the raw image bytes are the request body (JPEG, PNG or WebP, up to 4 MB, 5 per product). Same rules as for someone helping the retailer (photos.ts).
 storeRouter.post('/products/:id/images', rawImage, asyncHandler(async (req, res) => {
-  const id = idParam(req);
-  if (!Buffer.isBuffer(req.body) || !req.body.length) throw new AppError(415, 'BAD_IMAGE', 'Send a JPEG, PNG or WebP image as the request body (max 4 MB)');
-  const mime = sniffImage(req.body);
-  if (!mime) throw new AppError(415, 'BAD_IMAGE', 'That file is not a valid JPEG, PNG or WebP image');
   const s = await myStore(req);
-  if (!(await q1(pool, 'SELECT 1 FROM store_products WHERE id = ? AND retailer_id = ? AND deleted_at IS NULL', [id, s.retailer_id]))) throw notFound('Product');
-  const n = Number((await q1<any>(pool, 'SELECT COUNT(*) n FROM store_product_images WHERE product_id = ?', [id]))!.n);
-  if (n >= MAX_PHOTOS) throw new AppError(409, 'TOO_MANY_IMAGES', `A product can have at most ${MAX_PHOTOS} photos`);
-  const key = crypto.randomBytes(20).toString('hex');
-  await storage.put(`${key}.${EXT[mime]}`, req.body, mime);
-  await exec(pool, 'INSERT INTO store_product_images (product_id, retailer_id, file_key, mime, bytes, position) VALUES (?,?,?,?,?,?)', [id, s.retailer_id, key, mime, req.body.length, n]);
-  await syncCover(id);
-  res.status(201).json({ images: (await withPhotos([(await q1<any>(pool, 'SELECT * FROM store_products WHERE id = ?', [id]))!]))[0].images });
+  res.status(201).json(await addProductPhoto(s.retailer_id, idParam(req), req.body, req.auth!.userId));
 }));
-
 storeRouter.post('/products/:id/images/:imageId/cover', asyncHandler(async (req, res) => {
-  const id = idParam(req); const imageId = idParam(req, 'imageId');
-  const img = await q1<any>(pool, 'SELECT * FROM store_product_images WHERE id = ? AND product_id = ? AND retailer_id = ?', [imageId, id, req.auth!.userId]);
-  if (!img) throw notFound('Photo');
-  await exec(pool, 'UPDATE store_product_images SET position = position + 1 WHERE product_id = ?', [id]);
-  await exec(pool, 'UPDATE store_product_images SET position = 0 WHERE id = ?', [imageId]);
-  await syncCover(id);
-  res.json({ images: (await withPhotos([(await q1<any>(pool, 'SELECT * FROM store_products WHERE id = ?', [id]))!]))[0].images });
+  res.json(await makeProductCover(req.auth!.userId, idParam(req), idParam(req, 'imageId')));
+}));
+storeRouter.delete('/products/:id/images/:imageId', asyncHandler(async (req, res) => {
+  res.json(await removeProductPhoto(req.auth!.userId, idParam(req), idParam(req, 'imageId')));
 }));
 
-storeRouter.delete('/products/:id/images/:imageId', asyncHandler(async (req, res) => {
-  const id = idParam(req); const imageId = idParam(req, 'imageId');
-  const img = await q1<any>(pool, 'SELECT * FROM store_product_images WHERE id = ? AND product_id = ? AND retailer_id = ?', [imageId, id, req.auth!.userId]);
-  if (!img) throw notFound('Photo');
-  await exec(pool, 'DELETE FROM store_product_images WHERE id = ?', [imageId]);
-  await storage.remove(`${img.file_key}.${EXT[img.mime as keyof typeof EXT]}`);
-  await syncCover(id);
-  res.json({ images: (await withPhotos([(await q1<any>(pool, 'SELECT * FROM store_products WHERE id = ?', [id]))!]))[0].images });
+// The shop photo customers see at the top of the store.
+storeRouter.post('/me/photo', rawImage, asyncHandler(async (req, res) => {
+  const s = await myStore(req);
+  res.status(201).json(await setShopPhoto(s.retailer_id, req.body, req.auth!.userId));
+}));
+storeRouter.delete('/me/photo', asyncHandler(async (req, res) => {
+  const s = await myStore(req);
+  res.json(await removeShopPhoto(s.retailer_id));
 }));
 
 storeRouter.delete('/products/:id', asyncHandler(async (req, res) => {
@@ -512,13 +486,7 @@ storeRouter.put('/offers/:id', asyncHandler(async (req, res) => {
 // The banner picture of an offer: the raw image bytes are the request body (a wide picture, 2:1, looks best).
 storeRouter.post('/offers/:id/image', rawImage, asyncHandler(async (req, res) => {
   const id = idParam(req);
-  if (!Buffer.isBuffer(req.body) || !req.body.length) throw new AppError(415, 'BAD_IMAGE', 'Send a JPEG, PNG or WebP image as the request body (max 4 MB)');
-  const mime = sniffImage(req.body);
-  if (!mime) throw new AppError(415, 'BAD_IMAGE', 'That file is not a valid JPEG, PNG or WebP image');
-  if (!(await q1(pool, 'SELECT 1 FROM store_offers WHERE id = ? AND retailer_id = ?', [id, req.auth!.userId]))) throw notFound('Offer');
-  const key = crypto.randomBytes(20).toString('hex');
-  await storage.put(`${key}.${EXT[mime]}`, req.body, mime);
-  await exec(pool, 'UPDATE store_offers SET image_key = ?, image_mime = ? WHERE id = ?', [key, mime, id]);
+  await setOfferImage(req.auth!.userId, id, req.body, req.auth!.userId);
   res.status(201).json(await q1(pool, `${OFFER_COLS} WHERE id = ?`, [id]));
 }));
 storeRouter.delete('/offers/:id', asyncHandler(async (req, res) => {

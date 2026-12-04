@@ -38,6 +38,7 @@ import { retailerRouter } from './modules/retailers/retailers.routes';
 import { publicRouter } from './modules/public/public.routes';
 import { distributorSalesRouter, retailerSubscriptionRouter } from './modules/retailerSales/retailerSales.routes';
 import { storeRouter } from './modules/store/store.routes';
+import { storeHelperRouter } from './modules/store/helper.routes';
 import { customerRouter } from './modules/store/customer.routes';
 import { legalRouter } from './modules/legal/legal.routes';
 import { errorHandler } from './utils/errors';
@@ -102,6 +103,7 @@ export function createApp() {
   app.use('/api/v1/distributor', distributorRouter);
   app.use('/api/v1/catalog', catalogRouter);
   app.use('/api/v1/public', publicRouter); // the public shop window: no login
+  app.use('/api/v1/store-helper', storeHelperRouter);                 // pictures for a retailer's store, by whoever onboarded / looks after them
   app.use('/api/v1/store', storeRouter);                              // a retailer's own online store, billing counter and books
   app.use('/api/v1/customer', customerRouter);                        // end customers: sign up, find stores, order
   app.use('/api/v1/retailer/subscription', retailerSubscriptionRouter); // before retailerRouter: a retailer reads their own subscription
