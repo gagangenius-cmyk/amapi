@@ -60,8 +60,13 @@ describe('who may put up pictures for a retailer', () => {
       const r = await send(`/${shop.id}/photo`, t).expect(201);
       expect(r.body.photo_url).toMatch(/^\/api\/v1\/media\/[a-f0-9]{40}$/);
     }
+    // three photos, the first one is the cover
     const row = await q1<any>(pool, 'SELECT photo_by FROM retailer_stores WHERE retailer_id = ?', [shop.id]);
-    expect(row.photo_by).toBe(staff.id);
+    expect(row.photo_by).toBe(emp.id);
+    const view = (await request(app).get(`/api/v1/store-helper/${shop.id}`).set(auth(d.token)).expect(200)).body;
+    expect(view.store.photos).toHaveLength(3);
+    await send(`/${shop.id}/photo`, d.token).expect(201);
+    await send(`/${shop.id}/photo`, d.token).expect(409);   // at most 4
   });
 
   it('nobody else: another employee of the same distributor, another distributor, another company employee', async () => {
@@ -101,9 +106,14 @@ describe('who may put up pictures for a retailer', () => {
     await request(app).get(me.store.photo_url).expect(200).expect('Content-Type', 'image/png');
   });
 
-  it('the retailer can still change or remove the shop photo themselves', async () => {
-    await request(app).post('/api/v1/store/me/photo').set(auth(shop.token)).set('Content-Type', 'image/png').send(PNG).expect(201);
-    await request(app).delete('/api/v1/store/me/photo').set(auth(shop.token)).expect(200);
-    expect((await request(app).get('/api/v1/store/me').set(auth(shop.token)).expect(200)).body.store.photo_url).toBeNull();
+  it('the retailer can reorder and remove shop photos themselves', async () => {
+    const before = (await request(app).get('/api/v1/store/me').set(auth(shop.token)).expect(200)).body.store.photos;
+    const last = before[before.length - 1];
+    const cover = (await request(app).post(`/api/v1/store/me/photo/${last.id}/cover`).set(auth(shop.token)).expect(200)).body;
+    expect(cover.photo_url).toBe(last.url);
+    for (const p of before) await request(app).delete(`/api/v1/store/me/photo/${p.id}`).set(auth(shop.token)).expect(200);
+    const after = (await request(app).get('/api/v1/store/me').set(auth(shop.token)).expect(200)).body.store;
+    expect(after.photos).toHaveLength(0);
+    expect(after.photo_url).toBeNull();
   });
 });

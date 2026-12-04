@@ -28,22 +28,41 @@ async function save(img: { bytes: Buffer; mime: keyof typeof EXT }) {
 }
 const drop = (key: string | null, mime: string | null) => (key && mime ? storage.remove(`${key}.${EXT[mime as keyof typeof EXT]}`).catch(() => {}) : Promise.resolve());
 
-// ---- shop photo
-export async function setShopPhoto(retailerId: number, body: unknown, by: number) {
-  const img = imageOf(body);
-  const old = await q1<any>(pool, 'SELECT photo_key, photo_mime FROM retailer_stores WHERE retailer_id = ?', [retailerId]);
-  if (!old) throw notFound('Shop');
-  const key = await save(img);
-  await exec(pool, 'UPDATE retailer_stores SET photo_key = ?, photo_mime = ?, photo_by = ? WHERE retailer_id = ?', [key, img.mime, by, retailerId]);
-  await drop(old.photo_key, old.photo_mime);
-  return { photo_url: mediaPath(key) };
+// ---- shop photos: up to 4 (front, inside, counter...), shown as a banner at the top of the store.
+// The first one is the cover, also kept in retailer_stores.photo_key for places where only one fits.
+export const MAX_SHOP_PHOTOS = 4;
+export async function shopPhotos(retailerId: number) {
+  return (await q<any>(pool, 'SELECT id, file_key FROM store_shop_photos WHERE retailer_id = ? ORDER BY position, id', [retailerId])).map((p) => ({ id: p.id, url: mediaPath(p.file_key)! }));
 }
-export async function removeShopPhoto(retailerId: number) {
-  const old = await q1<any>(pool, 'SELECT photo_key, photo_mime FROM retailer_stores WHERE retailer_id = ?', [retailerId]);
-  if (!old) throw notFound('Shop');
-  await exec(pool, 'UPDATE retailer_stores SET photo_key = NULL, photo_mime = NULL, photo_by = NULL WHERE retailer_id = ?', [retailerId]);
-  await drop(old.photo_key, old.photo_mime);
-  return { photo_url: null };
+async function syncShopCover(retailerId: number) {
+  const first = await q1<any>(pool, 'SELECT file_key, mime, uploaded_by FROM store_shop_photos WHERE retailer_id = ? ORDER BY position, id LIMIT 1', [retailerId]);
+  await exec(pool, 'UPDATE retailer_stores SET photo_key = ?, photo_mime = ?, photo_by = ? WHERE retailer_id = ?', [first?.file_key ?? null, first?.mime ?? null, first?.uploaded_by ?? null, retailerId]);
+  return { photo_url: mediaPath(first?.file_key), photos: await shopPhotos(retailerId) };
+}
+export async function addShopPhoto(retailerId: number, body: unknown, by: number) {
+  const img = imageOf(body);
+  if (!(await q1(pool, 'SELECT 1 FROM retailer_stores WHERE retailer_id = ?', [retailerId]))) throw notFound('Shop');
+  const n = Number((await q1<any>(pool, 'SELECT COUNT(*) n FROM store_shop_photos WHERE retailer_id = ?', [retailerId]))!.n);
+  if (n >= MAX_SHOP_PHOTOS) throw new AppError(409, 'TOO_MANY_IMAGES', `A shop can have at most ${MAX_SHOP_PHOTOS} photos. Remove one first.`);
+  const key = await save(img);
+  await exec(pool, 'INSERT INTO store_shop_photos (retailer_id, file_key, mime, bytes, position, uploaded_by) VALUES (?,?,?,?,?,?)', [retailerId, key, img.mime, img.bytes.length, n, by]);
+  return syncShopCover(retailerId);
+}
+async function shopPhotoOf(retailerId: number, photoId: number) {
+  const p = await q1<any>(pool, 'SELECT * FROM store_shop_photos WHERE id = ? AND retailer_id = ?', [photoId, retailerId]);
+  if (!p) throw notFound('Photo');
+  return p;
+}
+export async function makeShopCover(retailerId: number, photoId: number) {
+  await shopPhotoOf(retailerId, photoId);
+  await exec(pool, 'UPDATE store_shop_photos SET position = IF(id = ?, 0, position + 1) WHERE retailer_id = ?', [photoId, retailerId]);
+  return syncShopCover(retailerId);
+}
+export async function removeShopPhoto(retailerId: number, photoId: number) {
+  const p = await shopPhotoOf(retailerId, photoId);
+  await exec(pool, 'DELETE FROM store_shop_photos WHERE id = ?', [photoId]);
+  await drop(p.file_key, p.mime);
+  return syncShopCover(retailerId);
 }
 
 // ---- product photos (the first is the cover, also kept in store_products.image_url)

@@ -12,7 +12,7 @@ import { storefrontProducts } from '../catalog/catalog.routes';
 import { storeAccess } from '../retailers/access';
 import { addStoreCustomer, ensureStore, money, presentOrder, presentProduct, presentStore, storeLive, storeQrText, todayIst } from './store.service';
 import { occasionsRouter } from './occasions';
-import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, removeProductPhoto, removeShopPhoto, setOfferImage, setShopPhoto } from './photos';
+import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, removeProductPhoto, removeShopPhoto, setOfferImage, addShopPhoto, makeShopCover, shopPhotos } from './photos';
 import { upiUri } from '../subscription/subscription.service';
 import { networkRetailerRouter } from '../network/network.routes';
 import { accrueIfDue, announceAccrual, applyRefund } from '../network/network.service';
@@ -47,7 +47,7 @@ storeRouter.get('/me', asyncHandler(async (req, res) => {
   const s = await myStore(req);
   const live = await storeLive(pool, s);
   res.json({
-    store: { ...presentStore(s, { live }), upi_id: s.upi_id, upi_payee: s.upi_payee, open_override: s.open_override, is_active: !!s.is_active, notice_text: s.notice_text ?? null, notice_expires_at: s.notice_expires_at ? new Date(s.notice_expires_at).toISOString() : null },
+    store: { ...presentStore(s, { live }), photos: await shopPhotos(s.retailer_id), upi_id: s.upi_id, upi_payee: s.upi_payee, open_override: s.open_override, is_active: !!s.is_active, notice_text: s.notice_text ?? null, notice_expires_at: s.notice_expires_at ? new Date(s.notice_expires_at).toISOString() : null },
     live, qr_text: storeQrText(s.code), store_code: s.code,
   });
 }));
@@ -180,14 +180,18 @@ storeRouter.delete('/products/:id/images/:imageId', asyncHandler(async (req, res
   res.json(await removeProductPhoto(req.auth!.userId, idParam(req), idParam(req, 'imageId')));
 }));
 
-// The shop photo customers see at the top of the store.
+// Shop photos (up to 4) customers see as a banner at the top of the store; the first is the cover.
 storeRouter.post('/me/photo', rawImage, asyncHandler(async (req, res) => {
   const s = await myStore(req);
-  res.status(201).json(await setShopPhoto(s.retailer_id, req.body, req.auth!.userId));
+  res.status(201).json(await addShopPhoto(s.retailer_id, req.body, req.auth!.userId));
 }));
-storeRouter.delete('/me/photo', asyncHandler(async (req, res) => {
+storeRouter.post('/me/photo/:photoId/cover', asyncHandler(async (req, res) => {
   const s = await myStore(req);
-  res.json(await removeShopPhoto(s.retailer_id));
+  res.json(await makeShopCover(s.retailer_id, idParam(req, 'photoId')));
+}));
+storeRouter.delete('/me/photo/:photoId', asyncHandler(async (req, res) => {
+  const s = await myStore(req);
+  res.json(await removeShopPhoto(s.retailer_id, idParam(req, 'photoId')));
 }));
 
 storeRouter.delete('/products/:id', asyncHandler(async (req, res) => {

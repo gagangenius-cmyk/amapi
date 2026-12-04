@@ -6,7 +6,7 @@ import { audit } from '../../utils/audit';
 import { asyncHandler, forbidden, notFound } from '../../utils/errors';
 import { idParam } from '../../utils/http';
 import { ensureStore } from './store.service';
-import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, removeProductPhoto, removeShopPhoto, setAdImage, setOfferImage, setShopPhoto } from './photos';
+import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, removeProductPhoto, removeShopPhoto, setAdImage, setOfferImage, addShopPhoto, makeShopCover, shopPhotos } from './photos';
 
 /*
  * Pictures for a retailer's store, put up by the person who onboarded the retailer and works with them on the ground,
@@ -84,7 +84,7 @@ storeHelperRouter.get('/:retailerId', asyncHandler(async (req, res) => {
   const offers = await q<any>(pool, 'SELECT id, title, description, is_active, image_key FROM store_offers WHERE retailer_id = ? ORDER BY id DESC', [rid]);
   const ads = await q<any>(pool, 'SELECT id, title, status, image_key FROM ad_banners WHERE retailer_id = ? ORDER BY id DESC LIMIT 50', [rid]);
   res.json({
-    store: { retailer_id: rid, name: store.name, code: store.code, address: store.address, pincode: store.pincode, photo_url: mediaPath(store.photo_key) },
+    store: { retailer_id: rid, name: store.name, code: store.code, address: store.address, pincode: store.pincode, photo_url: mediaPath(store.photo_key), photos: await shopPhotos(rid) },
     products: products.map((p) => ({ id: p.id, name: p.name, brand: p.brand, category: p.category, price: (Number(p.price_paise) / 100).toFixed(2), is_active: !!p.is_active,
       images: imgs.filter((i) => i.product_id === p.id).map((i) => ({ id: i.id, url: mediaPath(i.file_key)! })) })),
     offers: offers.map((o) => ({ id: o.id, title: o.title, description: o.description, is_active: !!o.is_active, image_url: mediaPath(o.image_key) })),
@@ -94,13 +94,17 @@ storeHelperRouter.get('/:retailerId', asyncHandler(async (req, res) => {
 
 storeHelperRouter.post('/:retailerId/photo', rawImage, asyncHandler(async (req, res) => {
   const { rid } = await helped(req);
-  const r = await setShopPhoto(rid, req.body, req.auth!.userId);
+  const r = await addShopPhoto(rid, req.body, req.auth!.userId);
   await log(req, rid, 'shop');
   res.status(201).json(r);
 }));
-storeHelperRouter.delete('/:retailerId/photo', asyncHandler(async (req, res) => {
+storeHelperRouter.post('/:retailerId/photo/:photoId/cover', asyncHandler(async (req, res) => {
   const { rid } = await helped(req);
-  const r = await removeShopPhoto(rid);
+  res.json(await makeShopCover(rid, idParam(req, 'photoId')));
+}));
+storeHelperRouter.delete('/:retailerId/photo/:photoId', asyncHandler(async (req, res) => {
+  const { rid } = await helped(req);
+  const r = await removeShopPhoto(rid, idParam(req, 'photoId'));
   await log(req, rid, 'shop_removed');
   res.json(r);
 }));

@@ -9,7 +9,8 @@ import { idParam } from '../../utils/http';
 import { toPaise } from '../../utils/money';
 import { issueTokens } from '../auth/auth.routes';
 import { claimOwner, orderSnapshot, ownerOnSignup } from '../network/network.service';
-import { addStoreCustomer, codeFromQr, distanceKm, money, openNow, presentOrder, presentProduct, presentStore, storeLive } from './store.service';
+import { shopPhotos } from './photos';
+import { addStoreCustomer, codeFromQr, distanceKm, money, openNow, presentOrder, presentProduct, presentStore, storeLive, storeQrText } from './store.service';
 import { upiUri } from '../subscription/subscription.service';
 import { currentSubscription } from '../retailerSales/retailerSales.routes';
 
@@ -208,7 +209,7 @@ async function storeView(id: number, w: Where) {
   const d = w.lat != null && w.lng != null && s.lat != null ? distanceKm(w.lat, w.lng, Number(s.lat), Number(s.lng)) : null;
   const cats = await q<any>(pool, 'SELECT category, COUNT(*) n FROM store_products WHERE retailer_id = ? AND deleted_at IS NULL AND is_active = 1 AND category IS NOT NULL GROUP BY category ORDER BY category', [id]);
   const offers = await q<any>(pool, `SELECT id, title, description, IF(image_key IS NULL, NULL, CONCAT('/api/v1/media/', image_key)) image_url FROM store_offers WHERE retailer_id = ? AND is_active = 1 AND (starts_on IS NULL OR starts_on <= CURDATE()) AND (ends_on IS NULL OR ends_on >= CURDATE()) ORDER BY id DESC LIMIT 10`, [id]);
-  return { store: presentStore(s, { distance: d }), categories: cats.map((c) => ({ name: c.category, products: Number(c.n) })), offers };
+  return { store: { ...presentStore(s, { distance: d }), photos: await shopPhotos(s.retailer_id), share_link: storeQrText(s.code) }, categories: cats.map((c) => ({ name: c.category, products: Number(c.n) })), offers };
 }
 
 customerRouter.get('/stores/:id', asyncHandler(async (req, res) => { res.json(await storeView(idParam(req), await whereOf(req, coords.parse(req.query)))); }));
