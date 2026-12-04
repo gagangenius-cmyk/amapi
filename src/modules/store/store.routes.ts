@@ -14,6 +14,8 @@ import { storeAccess } from '../retailers/access';
 import { addStoreCustomer, ensureStore, money, presentOrder, presentProduct, presentStore, storeLive, storeQrText, todayIst } from './store.service';
 import { occasionsRouter } from './occasions';
 import { upiUri } from '../subscription/subscription.service';
+import { networkRetailerRouter } from '../network/network.routes';
+import { accrueIfDue, announceAccrual, applyRefund } from '../network/network.service';
 
 /*
  * The retailer's own online store, billing counter and books. Everything here is for a signed-in retailer.
@@ -23,6 +25,7 @@ import { upiUri } from '../subscription/subscription.service';
 export const storeRouter = Router();
 storeRouter.use(authenticate, requireRole('retailer'));
 storeRouter.use(occasionsRouter);
+storeRouter.use(networkRetailerRouter);   // /network/*: my customer network, earnings, dues and withdrawals
 
 async function myStore(req: any) {
   const s = await ensureStore(pool, req.auth.userId);
@@ -296,7 +299,13 @@ storeRouter.get('/orders', asyncHandler(async (req, res) => {
 storeRouter.get('/orders/:id', asyncHandler(async (req, res) => {
   const o = await q1<any>(pool, 'SELECT * FROM store_orders WHERE id = ? AND retailer_id = ?', [idParam(req), req.auth!.userId]);
   if (!o) throw notFound('Order');
-  res.json(presentOrder(o, await q<any>(pool, 'SELECT * FROM store_order_items WHERE order_id = ?', [o.id])));
+  // a network order says so, and what it costs: the seller sees the commission before accepting
+  const items = await q<any>(pool, 'SELECT * FROM store_order_items WHERE order_id = ?', [o.id]);
+  const nc = await q1<any>(pool, 'SELECT total_paise, owner_status FROM network_commissions WHERE order_id = ?', [o.id]);
+  const owner = o.owner_retailer_id ? await q1<any>(pool, 'SELECT name FROM retailer_stores WHERE retailer_id = ?', [o.owner_retailer_id]) : null;
+  const rates = [...new Set(items.filter((i) => i.commission_bps != null).map((i) => Number(i.commission_bps) / 100))];
+  res.json({ ...presentOrder(o, items), refunded: money(o.refunded_paise),
+    network: o.owner_retailer_id ? { customer_of: owner?.name ?? null, commission_pct: rates, commission: nc ? money(nc.total_paise) : null, status: nc ? 'charged' : 'charged when delivered and paid' } : null });
 }));
 
 storeRouter.post('/orders/:id/transition', asyncHandler(async (req, res) => {
@@ -311,8 +320,10 @@ storeRouter.post('/orders/:id/transition', asyncHandler(async (req, res) => {
     // cash on delivery is paid when it is delivered; a UPI order is paid once the retailer sees the money
     const paid = to === 'delivered' && o.payment_method === 'cod';
     await exec(c, `UPDATE store_orders SET status = ?, payment_status = IF(?, 'paid', payment_status), upi_ref = COALESCE(?, upi_ref) WHERE id = ?`, [to, paid ? 1 : 0, upi_ref ?? null, id]);
+    if (to === 'delivered') await accrueIfDue(c, id);          // network commission: only once delivered AND paid
     return o;
   });
+  if (to === 'delivered') await announceAccrual(id);
   if (out.customer_id) {
     const text: Record<string, string> = { accepted: 'Your order was accepted', rejected: 'Your order was rejected', out_for_delivery: 'Your order is on its way', delivered: 'Your order was delivered', cancelled: 'Your order was cancelled' };
     notifyUsers([out.customer_id], text[to], `Order #${id}`, { type: 'customer_order', id });
@@ -322,9 +333,41 @@ storeRouter.post('/orders/:id/transition', asyncHandler(async (req, res) => {
 
 storeRouter.post('/orders/:id/mark-paid', asyncHandler(async (req, res) => {
   const { upi_ref } = z.object({ upi_ref: z.string().trim().max(60).optional() }).parse(req.body ?? {});
-  const r = await exec(pool, "UPDATE store_orders SET payment_status = 'paid', upi_ref = COALESCE(?, upi_ref) WHERE id = ? AND retailer_id = ? AND status NOT IN ('cancelled','rejected')", [upi_ref ?? null, idParam(req), req.auth!.userId]);
-  if (!r.affectedRows) throw notFound('Order');
+  const id = idParam(req);
+  await withTx(async (c) => {
+    const o = await q1<any>(c, "SELECT id FROM store_orders WHERE id = ? AND retailer_id = ? AND status NOT IN ('cancelled','rejected') FOR UPDATE", [id, req.auth!.userId]);
+    if (!o) throw notFound('Order');
+    await exec(c, "UPDATE store_orders SET payment_status = 'paid', upi_ref = COALESCE(?, upi_ref) WHERE id = ?", [upi_ref ?? null, id]);
+    await accrueIfDue(c, id);
+  });
+  await announceAccrual(id);
   res.json({ payment_status: 'paid' });
+}));
+
+/**
+ * Money given back to the customer on goods after delivery (the store pays it back itself: cash or UPI).
+ * A network order's commission shrinks in the same proportion; a full refund cancels it.
+ */
+storeRouter.post('/orders/:id/refund', asyncHandler(async (req, res) => {
+  const b = z.object({ amount: z.union([z.string(), z.number()]), reason: z.string().trim().min(3).max(200) }).parse(req.body);
+  const amount = toPaise(b.amount);
+  if (amount <= 0) throw new AppError(400, 'BAD_AMOUNT', 'Enter an amount above zero');
+  const id = idParam(req); const r = req.auth!.userId;
+  const out = await withTx(async (c) => {
+    const o = await q1<any>(c, "SELECT * FROM store_orders WHERE id = ? AND retailer_id = ? AND channel = 'online' FOR UPDATE", [id, r]);
+    if (!o) throw notFound('Order');
+    if (o.status !== 'delivered') throw new AppError(409, 'NOT_DELIVERED', 'Only a delivered order can be refunded. Cancel it instead.');
+    const goods = Number(o.subtotal_paise) - Number(o.discount_paise);
+    const left = goods - Number(o.refunded_paise);
+    if (amount > left) throw new AppError(409, 'MORE_THAN_PAID', `At most ₹${money(left)} of goods can still be refunded on this order`);
+    const refunded = Number(o.refunded_paise) + amount;
+    await exec(c, 'UPDATE store_orders SET refunded_paise = ? WHERE id = ?', [refunded, id]);
+    const net = await applyRefund(c, o, refunded, r);
+    await audit(r, 'store.order_refund', 'store_orders', id, { amount, reason: b.reason }, c);
+    return { refunded, commission: net ? net.total : null, customer: o.customer_id };
+  });
+  if (out.customer) notifyUsers([out.customer], 'Refund', `₹${money(amount)} refunded on order #${id}`, { type: 'customer_order', id });
+  res.json({ refunded: money(out.refunded), commission: out.commission == null ? null : money(out.commission) });
 }));
 
 async function restock(c: Conn, orderId: number) {

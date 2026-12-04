@@ -5,6 +5,8 @@ import { env } from '../../config/env';
 import { asyncHandler } from '../../utils/errors';
 import { storefrontProducts } from '../catalog/catalog.routes';
 import { codeFromQr, PLAY_STORE_URL, presentStore, storeLive, storeQrText } from '../store/store.service';
+import { loadSettings, pct } from '../network/network.service';
+import { fromPaise } from '../../utils/money';
 
 /**
  * The public shop window: list prices of products that distributors have published (active, approved, not kept for chosen
@@ -36,11 +38,23 @@ publicRouter.get('/products', asyncHandler(async (req, res) => {
   res.json({ products: all.slice(qs.offset, qs.offset + qs.limit), total: all.length, categories: [...categories].sort() });
 }));
 
+// The network commission rates, for the public website (no login). Only the published rules: no amounts, stores or people.
+publicRouter.get('/network-rates', asyncHandler(async (_req, res) => {
+  const s = await loadSettings(pool);
+  const cats = await q<any>(pool, 'SELECT category, total_bps, owner_bps FROM network_commission_rates ORDER BY category');
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json({
+    enabled: s.enabled, total_pct: pct(s.total_bps), owner_pct: pct(s.owner_bps), company_pct: pct(s.total_bps - s.owner_bps),
+    min_order: fromPaise(s.min_order_paise), hold_days: s.hold_days, min_payout: fromPaise(s.min_payout_paise),
+    categories: cats.map((c) => ({ category: c.category, total_pct: pct(c.total_bps), owner_pct: pct(c.owner_bps) })),
+  });
+}));
+
 // What a store's QR code points a first-time visitor to: the store's name and where to get the app (the code rides along in the Play Store link).
 publicRouter.get('/store/:code', asyncHandler(async (req, res) => {
   const code = codeFromQr(String(req.params.code));
   const s = code ? await q1<any>(pool, 'SELECT * FROM retailer_stores WHERE code = ?', [code]) : null;
   if (!s || !(await storeLive(pool, s))) { res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Store not found' } }); return; }
   const st = presentStore(s);
-  res.json({ store: { name: st.name, address: st.address, open_now: st.open_now }, get_the_app: storeQrText(s.code), play_store_url: PLAY_STORE_URL });
+  res.json({ store: { code: s.code, name: st.name, address: st.address, pincode: st.pincode, open_now: st.open_now, opens_at: st.opens_at, closes_at: st.closes_at, delivery_enabled: st.delivery_enabled }, get_the_app: storeQrText(s.code), play_store_url: PLAY_STORE_URL });
 }));

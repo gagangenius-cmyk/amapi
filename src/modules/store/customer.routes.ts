@@ -8,6 +8,7 @@ import { AppError, asyncHandler, notFound } from '../../utils/errors';
 import { idParam } from '../../utils/http';
 import { toPaise } from '../../utils/money';
 import { issueTokens } from '../auth/auth.routes';
+import { claimOwner, orderSnapshot, ownerOnSignup } from '../network/network.service';
 import { addStoreCustomer, codeFromQr, distanceKm, money, openNow, presentOrder, presentProduct, presentStore, storeLive } from './store.service';
 import { upiUri } from '../subscription/subscription.service';
 import { currentSubscription } from '../retailerSales/retailerSales.routes';
@@ -45,6 +46,8 @@ customerRouter.post('/register', asyncHandler(async (req, res) => {
       await exec(c, 'INSERT INTO customer_profiles (user_id, address, pincode, lat, lng, pinned_retailer_id, joined_via) VALUES (?,?,?,?,?,?,?)',
         [u.insertId, b.address ?? null, b.pincode ?? null, b.lat ?? null, b.lng ?? null, store?.retailer_id ?? null, store ? `qr:${store.code}` : null]);
       if (store) { await addStoreCustomer(c, store.retailer_id, { name: b.name, phone: b.phone, customerId: u.insertId, source: 'qr' }); joined = store; }
+      // the network owner: this store's QR, else the retailer who had added this phone number first
+      await ownerOnSignup(c, u.insertId, b.phone, store?.retailer_id ?? null);
       return u.insertId as number;
     });
   } catch (e: any) {
@@ -233,6 +236,7 @@ customerRouter.post('/scan', asyncHandler(async (req, res) => {
   const view = await storeView(s.retailer_id, await whereOf(req, b));
   const before = await q1(pool, 'SELECT 1 FROM store_customers WHERE retailer_id = ? AND phone = ?', [s.retailer_id, u.phone]);
   await addStoreCustomer(pool, s.retailer_id, { name: u.name, phone: u.phone, customerId: m.id, source: 'qr' });
+  await claimOwner(pool, m.id, s.retailer_id, 'qr_scan');      // only when no store owns this customer yet
   if (!m.pinned_retailer_id) await exec(pool, 'UPDATE customer_profiles SET pinned_retailer_id = ? WHERE user_id = ?', [s.retailer_id, m.id]);
   if (!before) notifyUsers([s.retailer_id], 'New customer', `${u.name} joined your store.`, { type: 'store_customer' });
   res.json({ ...view, joined: !before });
@@ -272,10 +276,14 @@ customerRouter.post('/orders', asyncHandler(async (req, res) => {
     if (subtotal < Number(s.min_order_paise)) throw new AppError(409, 'BELOW_MINIMUM', `The minimum order here is ₹${money(s.min_order_paise)}`);
     const free = s.free_delivery_above_paise != null && subtotal >= Number(s.free_delivery_above_paise);
     const fee = free ? 0 : Number(s.delivery_fee_paise);
-    const o = await exec(c, `INSERT INTO store_orders (retailer_id, customer_id, customer_name, customer_phone, channel, status, payment_method, payment_status, subtotal_paise, delivery_fee_paise, total_paise, delivery_address, lat, lng, note)
-      VALUES (?,?,?,?,'online','placed',?,'pending',?,?,?,?,?,?,?)`, [b.retailer_id, me, u.name, u.phone, b.payment_method, subtotal, fee, subtotal + fee, b.address, b.lat ?? null, b.lng ?? null, b.note ?? null]);
+    // a customer owned by another retailer makes this a network order: the owner and the rates are fixed now, at placement
+    const net = await orderSnapshot(c, me, b.retailer_id);
+    const o = await exec(c, `INSERT INTO store_orders (retailer_id, customer_id, customer_name, customer_phone, channel, status, payment_method, payment_status, subtotal_paise, delivery_fee_paise, total_paise, delivery_address, lat, lng, note, owner_retailer_id)
+      VALUES (?,?,?,?,'online','placed',?,'pending',?,?,?,?,?,?,?,?)`, [b.retailer_id, me, u.name, u.phone, b.payment_method, subtotal, fee, subtotal + fee, b.address, b.lat ?? null, b.lng ?? null, b.note ?? null, net?.ownerId ?? null]);
     for (const l of lines) {
-      await exec(c, 'INSERT INTO store_order_items (order_id, product_id, name, unit, qty, unit_price_paise, cost_paise, line_total_paise) VALUES (?,?,?,?,?,?,?,?)', [o.insertId, l.p.id, l.p.name, l.p.unit, l.qty, l.p.price_paise, l.p.cost_paise, Number(l.p.price_paise) * l.qty]);
+      const rate = net ? net.rateOf(l.p.category) : null;
+      await exec(c, `INSERT INTO store_order_items (order_id, product_id, name, unit, qty, unit_price_paise, cost_paise, line_total_paise, category, gst_rate_bps, commission_bps, owner_bps)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, [o.insertId, l.p.id, l.p.name, l.p.unit, l.qty, l.p.price_paise, l.p.cost_paise, Number(l.p.price_paise) * l.qty, l.p.category ?? null, l.p.gst_rate_bps ?? 0, rate?.total_bps ?? null, rate?.owner_bps ?? null]);
       await exec(c, 'UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ?', [l.qty, l.p.id]);          // held for this order
     }
     await addStoreCustomer(c, b.retailer_id, { name: u.name, phone: u.phone, customerId: me, source: 'online' });

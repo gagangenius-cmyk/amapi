@@ -41,6 +41,16 @@ Set `WEBHOOK_SECRET` to enable `POST /api/v1/ledger/webhook/payment` (header `x-
 | Ops | `GET /health`, `GET /ready` (includes `ledger_immutable`), `GET /metrics` (Prometheus; needs `METRICS_TOKEN` in production) |
 | Ledger | `POST /ledger/transaction` (Idempotency-Key), `POST /ledger/transaction/:id/reverse`, `GET /ledger/statement`, `POST /ledger/webhook/payment` |
 
+## Customer network commission ("Network Income", migration 039)
+A customer belongs to the retailer who brought them (store QR at sign-up; else the retailer who first added that phone; else the first store QR they scan). When they buy from a **different** store, that order carries a commission (default 4%: 1.5% owner, 2.5% company). Same store = nothing.
+- Rates and the owner are snapshotted on the order at placement; commission accrues once the online order is **delivered and paid** (one per order, unique key).
+- Base = goods without GST, delivery fee or discount (`network.calc.ts`, unit-tested in `tests/network-calc.test.ts`).
+- Customers pay the store directly, so the seller owes the commission to the company: it pays by UPI + UTR, an admin confirms. The owner's share becomes withdrawable after `hold_days` **and** once the seller's payment covers it (oldest first). Refunds (`POST /store/orders/:id/refund`) shrink it proportionally; if already paid out, it is taken back from the next payout.
+- An owner whose AAYME plan is not active at delivery earns nothing for that order, and the seller is charged only the company share.
+- Retailer: `GET /store/network/summary|earnings|charges|payouts`, `POST /store/network/dues/payments`, `POST /store/network/payouts`.
+- Admin: `GET/PUT /admin/network/settings`, `PUT /admin/network/rates`, `DELETE /admin/network/rates/:id`, `GET /admin/network/summary|commissions`, `GET /admin/network/dues-payments`, `POST .../:id/confirm|reject`, `GET /admin/network/payouts`, `POST .../:id/paid|reject`, `GET /admin/network/owners?phone=`, `PUT /admin/network/owners/:customerId` (store code + reason; logged in `customer_owner_history`).
+- Not done: GST on the commission and TDS on payouts are not computed (confirm with a CA); counter (POS) bills never carry network commission.
+
 ## Deviations from the original blueprint (and why)
 - Paise integers instead of floats/decimals; `amount` replaces `total_amount`/`paid_amount`.
 - Ledger is append-only; running balance is locked on the retailer↔distributor relation row; `Idempotency-Key` required on writes.
