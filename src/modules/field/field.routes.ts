@@ -254,7 +254,7 @@ fieldRouter.post('/punch', requireRole('employee'), asyncHandler(async (req, res
   const e = req.auth!.userId; const d = distributorOf(req);
   let retailerId: number;
   try {
-    const p = jwt.verify(b.code.replace(/^aayme-visit:/, ''), env.jwtSecret) as any;
+    const p = jwt.verify(b.code.replace(/^aayme-visit:/, ''), env.jwtSecret, { algorithms: ['HS256'] }) as any;
     if (p.purpose !== 'visit' || !Number.isInteger(p.r)) throw new Error('not a visit code');
     retailerId = p.r;
   } catch { throw new AppError(400, 'BAD_VISIT_CODE', 'This QR is not valid or has expired. Ask the retailer to open a fresh one in their app.'); }

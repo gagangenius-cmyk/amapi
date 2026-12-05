@@ -28,7 +28,7 @@ invoiceRouter.get('/orders/:id/invoice-link', authenticate, asyncHandler(async (
 invoiceRouter.get('/orders/:id/invoice', asyncHandler(async (req, res) => {
   const id = idParam(req);
   try {
-    const p = jwt.verify(String(req.query.t ?? ''), env.jwtSecret) as any;
+    const p = jwt.verify(String(req.query.t ?? ''), env.jwtSecret, { algorithms: ['HS256'] }) as any;
     if (p.purpose !== 'invoice' || p.orderId !== id) throw new Error('scope');
   } catch {
     throw new AppError(401, 'UNAUTHENTICATED', 'Invoice link is invalid or expired');

@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import express, { Router } from 'express';
 import { z } from 'zod';
 import { exec, pool, q, q1 } from '../../db/pool';
-import { authenticate, requireRole } from '../../middleware/auth';
+import { authenticate, requireRole, requireTwoFactor } from '../../middleware/auth';
 import { notifyUsers } from '../../services/notify';
 import { EXT, sniffImage, storage } from '../../services/storage';
 import { audit } from '../../utils/audit';
@@ -18,7 +18,7 @@ import { todayIst } from '../store/store.service';
  * ones that are running today and aimed at their pincode. Money is never handled here: the reference is checked by the admin.
  */
 export const adsRouter = Router();
-adsRouter.use(authenticate);
+adsRouter.use(authenticate, requireTwoFactor);   // the admin approves paid banners here: same second-factor rule as /admin
 
 const rawImage = express.raw({ type: ['image/*', 'application/octet-stream'], limit: '4mb' });
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date looks like 2026-12-01');

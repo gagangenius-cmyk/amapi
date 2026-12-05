@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { Conn, pool, q, q1 } from '../../db/pool';
-import { AuthCtx, authenticate, requireRole } from '../../middleware/auth';
+import { AuthCtx, authenticate, requireRole, requireTwoFactor } from '../../middleware/auth';
 import { audit } from '../../utils/audit';
 import { asyncHandler, forbidden, notFound } from '../../utils/errors';
 import { idParam } from '../../utils/http';
@@ -20,7 +20,8 @@ import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, 
  * Every change is written to the audit log with who did it.
  */
 export const storeHelperRouter = Router();
-storeHelperRouter.use(authenticate, requireRole('distributor', 'employee', 'company_employee', 'admin'));
+// admins and company employees need their second factor here too, as on their own routes
+storeHelperRouter.use(authenticate, requireRole('distributor', 'employee', 'company_employee', 'admin'), requireTwoFactor);
 
 /** SQL condition (on users `u`) for the retailers this person may help, with its arguments. */
 function scope(a: AuthCtx): { where: string; args: unknown[] } {
