@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
 import express, { Router } from 'express';
 import { z } from 'zod';
 import { Conn, exec, pool, q, q1, withTx } from '../../db/pool';
@@ -15,7 +16,7 @@ import { occasionsRouter } from './occasions';
 import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, removeProductPhoto, removeShopPhoto, setOfferImage, addShopPhoto, makeShopCover, shopPhotos } from './photos';
 import { upiUri } from '../subscription/subscription.service';
 import { networkRetailerRouter } from '../network/network.routes';
-import { accrueIfDue, announceAccrual, applyRefund } from '../network/network.service';
+import { accrueIfDue, announceAccrual, applyRefund, claimOwner } from '../network/network.service';
 
 /*
  * The retailer's own online store, billing counter and books. Everything here is for a signed-in retailer.
@@ -242,9 +243,10 @@ storeRouter.get('/customers', asyncHandler(async (req, res) => {
   const where = ['sc.retailer_id = ?']; const args: unknown[] = [req.auth!.userId];
   if (text) { where.push('(sc.name LIKE ? OR sc.phone LIKE ?)'); args.push(`%${text}%`, `%${text}%`); }
   const rows = await q<any>(pool, `SELECT sc.*, (SELECT COUNT(*) FROM store_orders o WHERE o.retailer_id = sc.retailer_id AND o.customer_phone = sc.phone AND o.status NOT IN ('cancelled','rejected')) orders,
-      (SELECT COALESCE(SUM(o.total_paise),0) FROM store_orders o WHERE o.retailer_id = sc.retailer_id AND o.customer_phone = sc.phone AND o.status NOT IN ('cancelled','rejected')) spent
+      (SELECT COALESCE(SUM(o.total_paise),0) FROM store_orders o WHERE o.retailer_id = sc.retailer_id AND o.customer_phone = sc.phone AND o.status NOT IN ('cancelled','rejected')) spent,
+      EXISTS (SELECT 1 FROM users cu WHERE cu.id = sc.customer_id AND cu.created_by = sc.retailer_id) login_by_you
     FROM store_customers sc WHERE ${where.join(' AND ')} ORDER BY sc.id DESC LIMIT 300`, args);
-  res.json({ customers: rows.map((c) => ({ id: c.id, name: c.name, phone: c.phone, source: c.source, has_app: !!c.customer_id, orders: Number(c.orders), spent: money(c.spent), joined: c.created_at })) });
+  res.json({ customers: rows.map((c) => ({ id: c.id, name: c.name, phone: c.phone, source: c.source, has_app: !!c.customer_id, login_by_you: !!c.login_by_you, orders: Number(c.orders), spent: money(c.spent), joined: c.created_at })) });
 }));
 storeRouter.put('/customers/:id', asyncHandler(async (req, res) => {
   const b = z.object({ name: z.string().trim().min(2).max(120) }).parse(req.body);
@@ -253,10 +255,45 @@ storeRouter.put('/customers/:id', asyncHandler(async (req, res) => {
   res.json({ ok: true });
 }));
 storeRouter.post('/customers', asyncHandler(async (req, res) => {
-  const b = z.object({ name: z.string().trim().min(2).max(120), phone: z.string().regex(/^\d{10}$/, '10-digit phone') }).parse(req.body);
+  // With a password, the customer also gets an app login (phone + this password) that the retailer hands over to them.
+  const b = z.object({ name: z.string().trim().min(2).max(120), phone: z.string().regex(/^\d{10}$/, '10-digit phone'), password: z.string().min(8, 'Password needs 8+ characters').max(100).optional() }).parse(req.body);
   const s = await myStore(req);
-  const c = await addStoreCustomer(pool, s.retailer_id, { name: b.name, phone: b.phone, source: 'manual' });
-  res.status(201).json({ id: c.id, name: c.name, phone: c.phone });
+  if (!b.password) {
+    const c = await addStoreCustomer(pool, s.retailer_id, { name: b.name, phone: b.phone, source: 'manual' });
+    return res.status(201).json({ id: c.id, name: c.name, phone: c.phone, has_app: !!c.customer_id });
+  }
+  const hash = await bcrypt.hash(b.password, 10);
+  let row: any;
+  try {
+    row = await withTx(async (c) => {
+      if (await q1(c, 'SELECT id FROM users WHERE phone = ?', [b.phone])) {
+        throw new AppError(409, 'PHONE_TAKEN', 'This number already has an AAYME login. The customer can sign in, or use "Forgot password" on the sign-in page.');
+      }
+      const u = await exec(c, "INSERT INTO users (role, phone, name, password_hash, created_by) VALUES ('customer',?,?,?,?)", [b.phone, b.name, hash, s.retailer_id]);
+      await exec(c, "INSERT INTO customer_profiles (user_id, address, pincode, lat, lng, pinned_retailer_id, joined_via) VALUES (?,NULL,?,?,?,?,?)",
+        [u.insertId, s.pincode ?? null, s.lat ?? null, s.lng ?? null, s.retailer_id, `store:${s.code}`]);
+      const sc = await addStoreCustomer(c, s.retailer_id, { name: b.name, phone: b.phone, customerId: u.insertId, source: 'manual' });
+      await claimOwner(c, u.insertId, s.retailer_id, 'retailer_added');
+      return sc;
+    });
+  } catch (e: any) {
+    if (e?.code === 'ER_DUP_ENTRY') throw new AppError(409, 'PHONE_TAKEN', 'This number already has an AAYME login.');
+    throw e;
+  }
+  await audit(req.auth!.userId, 'store.customer_login_created', 'user', row.customer_id, { phone: b.phone });
+  res.status(201).json({ id: row.id, name: row.name, phone: row.phone, has_app: true });
+}));
+
+// A new password for a customer login THIS store created (customers who signed up themselves reset it with "Forgot password").
+storeRouter.post('/customers/:id/password', asyncHandler(async (req, res) => {
+  const { password } = z.object({ password: z.string().min(8, 'Password needs 8+ characters').max(100) }).parse(req.body);
+  const s = await myStore(req);
+  const sc = await q1<any>(pool, "SELECT sc.customer_id FROM store_customers sc JOIN users u ON u.id = sc.customer_id AND u.role = 'customer' AND u.created_by = sc.retailer_id WHERE sc.id = ? AND sc.retailer_id = ?", [idParam(req), s.retailer_id]);
+  if (!sc) throw notFound('Customer login made by your store');
+  await exec(pool, 'UPDATE users SET password_hash = ?, failed_logins = 0, locked_until = NULL WHERE id = ?', [await bcrypt.hash(password, 10), sc.customer_id]);
+  await exec(pool, 'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP() WHERE user_id = ? AND revoked_at IS NULL', [sc.customer_id]);
+  await audit(req.auth!.userId, 'store.customer_password_set', 'user', sc.customer_id);
+  res.json({ ok: true });
 }));
 
 // ---------------------------------------------------------------------------------------------
