@@ -9,6 +9,7 @@ import { AppError, asyncHandler } from '../../utils/errors';
 import { audit } from '../../utils/audit';
 import { logger } from '../../utils/logger';
 import { otpEmail, sendMail } from '../../services/mailer';
+import { sendOtpSms } from '../../services/sms';
 import { DEFAULT_PERMISSIONS } from '../distributors/subscription';
 import * as totp from '../../utils/totp';
 
@@ -83,6 +84,13 @@ async function consumeOtp(identifier: string, purpose: OtpPurpose, code: string)
 export async function mailCode(to: string, code: string, purpose: OtpPurpose, userId: number): Promise<boolean> {
   try { await sendMail(otpEmail(to, code, OTP_TTL_MIN, purpose)); return true; }
   catch (err) { logger.error({ err, userId }, 'OTP email failed'); return false; }
+}
+
+/** The same code by SMS to the account's mobile (MSG91). False when SMS is off or the provider refused. */
+export async function smsCode(phone: string, code: string, userId: number): Promise<boolean> {
+  if (!(process.env.MSG91_AUTH_KEY && process.env.MSG91_OTP_TEMPLATE) && !env.isTest) return false;
+  try { await sendOtpSms(phone, code); return true; }
+  catch (err) { logger.error({ err, userId }, 'OTP SMS failed'); return false; }
 }
 
 // ---------- register / login / refresh / logout ----------
@@ -222,7 +230,7 @@ authRouter.post('/logout', authenticate, asyncHandler(async (req, res) => {
   res.status(204).end();
 }));
 
-// ---------- OTP sign-in / password reset (code is EMAILED to the address on the account) ----------
+// ---------- OTP sign-in / password reset (code goes by SMS to the account's mobile and by email to its address) ----------
 // The person identifies themselves by email or phone.
 const identifierSchema = z.string().trim().min(5).max(190).transform((s) => (s.includes('@') ? s.toLowerCase() : s));
 const findByIdentifier = (identifier: string) =>
@@ -230,10 +238,15 @@ const findByIdentifier = (identifier: string) =>
 
 authRouter.post('/otp/request', asyncHandler(async (req, res) => {
   const b = z.object({ identifier: identifierSchema, purpose: z.enum(['login', 'reset']) }).parse(req.body);
-  // Same response whether or not the account exists (or has an email), so accounts can't be enumerated.
+  // Same response whether or not the account exists (or has an email / mobile), so accounts can't be enumerated.
+  // The one code goes by SMS to the account's mobile and by email to its address, whichever it has; either works.
   const user = await findByIdentifier(b.identifier);
   const code = await createOtp(pool, b.identifier, b.purpose);
-  const delivered = user?.email ? await mailCode(user.email, code, b.purpose, user.id) : false;
+  const [bySms, byMail] = user ? await Promise.all([
+    user.phone ? smsCode(user.phone, code, user.id) : false,
+    user.email ? mailCode(user.email, code, b.purpose, user.id) : false,
+  ]) : [false, false];
+  const delivered = bySms || byMail;
   res.status(202).json({ sent: true, ...(env.otpDevEcho && delivered ? { dev_code: code } : {}) });
 }));
 

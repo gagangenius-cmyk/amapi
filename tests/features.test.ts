@@ -9,6 +9,7 @@ import { exec, pool, q1 } from '../src/db/pool';
 import { signAccess } from '../src/middleware/auth';
 import { attachSocket } from '../src/modules/chat/chat.routes';
 import { testOutbox } from '../src/services/mailer';
+import { testSmsOutbox } from '../src/services/sms';
 
 const app = createApp();
 let n = 0;
@@ -94,6 +95,24 @@ describe('OTP by email (Nodemailer)', () => {
     await request(app).post('/api/v1/auth/otp/request').send({ identifier: u.email, purpose: 'login' }).expect(202);
     await request(app).post('/api/v1/auth/otp/request').send({ identifier: u.email, purpose: 'login' }).expect(202);
     await request(app).post('/api/v1/auth/otp/request').send({ identifier: u.email, purpose: 'login' }).expect(429);
+  });
+
+  it('sends the code by SMS too, so a customer with no email can reset a forgotten password', async () => {
+    const phone = `7${String(Date.now()).slice(-9)}`;
+    await request(app).post('/api/v1/customer/register').send({ name: 'No Email', phone, password: 'first-pass-1' }).expect(201);
+    const n0 = testSmsOutbox.length;
+    await request(app).post('/api/v1/auth/otp/request').send({ identifier: phone, purpose: 'reset' }).expect(202);
+    expect(testSmsOutbox.length).toBe(n0 + 1);
+    const sms = testSmsOutbox[testSmsOutbox.length - 1];
+    expect(sms.to).toBe(phone);
+    const r = await request(app).post('/api/v1/auth/otp/verify').send({ identifier: phone, purpose: 'reset', code: sms.code, new_password: 'second-pass-2' }).expect(200);
+    expect(r.body.role).toBe('customer');
+    await request(app).post('/api/v1/auth/login').send({ phone, password: 'second-pass-2' }).expect(200);
+    await request(app).post('/api/v1/auth/login').send({ phone, password: 'first-pass-1' }).expect(401);
+    // an unknown number gets the same answer and no SMS
+    const n1 = testSmsOutbox.length;
+    await request(app).post('/api/v1/auth/otp/request').send({ identifier: '7000000001', purpose: 'reset' }).expect(202);
+    expect(testSmsOutbox.length).toBe(n1);
   });
 
   it('resets password with an emailed code and revokes old sessions', async () => {
