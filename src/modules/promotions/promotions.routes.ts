@@ -5,11 +5,12 @@ import { notifyUsers } from '../../services/notify';
 import { audit } from '../../utils/audit';
 import { AppError, asyncHandler, notFound } from '../../utils/errors';
 import { idParam } from '../../utils/http';
-import { toPaise } from '../../utils/money';
+import { fromPaise, toPaise } from '../../utils/money';
 import { PLAY_STORE_URL, presentStore } from '../store/store.service';
 import { codeFromReferral, matchesTarget, Method, METHODS, referralCode, referralQrText, sameTerms, Target, targetProblem, Terms, termsProblem } from './promo.calc';
 import { areaOfPincode } from './pincodes';
 import { areaOf, expireLeads, loadTarget, presentLead, presentVersion, promotionImage, reach, versionTerms } from './promo.service';
+import { accrueLeadIncentive } from '../incentives/incentive.service';
 
 /*
  * Business Promotions, mounted inside the store router (the caller is a signed-in retailer):
@@ -242,6 +243,7 @@ promotionsRouter.post('/leads/:id/status', asyncHandler(async (req, res) => {
     await exec(c, `UPDATE promotion_leads SET status = ?, incentive_paise = ?, sale_amount_paise = COALESCE(?, sale_amount_paise), outcome_note = COALESCE(?, outcome_note)${closing ? ', closed_at = UTC_TIMESTAMP()' : ''} WHERE id = ?`,
       [b.status, incentive, b.sale_amount ?? null, b.note ?? null, id]);
     await exec(c, 'INSERT INTO promotion_lead_events (lead_id, status, note, actor_id) VALUES (?,?,?,?)', [id, b.status, b.note ?? null, me]);
+    if (b.status === 'won') await accrueLeadIncentive(c, { id, promotion_id: Number(l.promotion_id), partner_retailer_id: Number(l.partner_retailer_id), owner_retailer_id: me }, incentive, me);   // into the partner's incentive wallet
     return { partner: Number(l.partner_retailer_id), name: l.customer_name, incentive };
   });
   await audit(me, 'promotion.lead_status', 'promotion_leads', id, { status: b.status, incentive: out.incentive });
@@ -439,7 +441,10 @@ customerPromoRouter.get('/promo/:code', asyncHandler(async (req, res) => {
   const owner = await q1<any>(pool, 'SELECT * FROM retailer_stores WHERE retailer_id = ?', [p.owner_retailer_id]);
   const partner = await q1<any>(pool, 'SELECT name FROM retailer_stores WHERE retailer_id = ?', [pp.partner_retailer_id]);
   const t = presentVersion(v);
+  // a direct-sale offer can be bought in the app: the order carries the partner's code (Phase 3 attribution)
+  const sp = v.allow_direct && p.store_product_id ? await q1<any>(pool, 'SELECT id, name, price_paise, unit, stock_qty, kind FROM store_products WHERE id = ? AND retailer_id = ? AND is_active = 1 AND deleted_at IS NULL', [p.store_product_id, p.owner_retailer_id]) : null;
   res.json({
+    product: sp ? { id: sp.id, name: sp.name, price: fromPaise(Number(sp.price_paise)), unit: sp.unit, stock_qty: sp.kind === 'service' ? 20 : Number(sp.stock_qty) } : null,
     referral_code: pp.referral_code, title: p.title, image_url: await promotionImage(p.store_product_id), store_product_id: p.store_product_id,
     running: p.status === 'active' && new Date(v.valid_until).getTime() > Date.now(),
     // the customer never sees what the partner earns

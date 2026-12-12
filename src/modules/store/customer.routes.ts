@@ -10,6 +10,7 @@ import { toPaise } from '../../utils/money';
 import { issueTokens } from '../auth/auth.routes';
 import { claimOwner, orderSnapshot, ownerOnSignup } from '../network/network.service';
 import { coinSnapshot } from '../subretail/coins.service';
+import { cancelAttribution, findAttribution, saveAttribution } from '../incentives/incentive.service';
 import { customerPromoRouter } from '../promotions/promotions.routes';
 import { codeFromReferral } from '../promotions/promo.calc';
 import { shopPhotos } from './photos';
@@ -261,6 +262,7 @@ customerRouter.post('/orders', asyncHandler(async (req, res) => {
   const b = z.object({
     retailer_id: z.number().int().positive(), items: z.array(z.object({ product_id: z.number().int().positive(), qty: z.number().int().min(1).max(1000) })).min(1).max(100),
     payment_method: z.enum(['cod', 'upi']), address: z.string().trim().min(3).max(255), lat: z.number().min(-90).max(90).optional(), lng: z.number().min(-180).max(180).optional(), note: z.string().trim().max(300).optional(),
+    referral_code: z.string().trim().max(20).optional(),      // a partner shop's code from a shared offer
   }).parse(req.body);
   const me = req.auth!.userId;
   const u = (await q1<any>(pool, 'SELECT name, phone FROM users WHERE id = ?', [me]))!;
@@ -286,7 +288,10 @@ customerRouter.post('/orders', asyncHandler(async (req, res) => {
     // a customer owned by another retailer makes this a network order: the owner and the rates are fixed now, at placement
     const net = await orderSnapshot(c, me, b.retailer_id);
     // a customer of one of this shop's Sub Retailers: that Sub Retailer earns coins instead, at the rate fixed now
-    const coin = await coinSnapshot(c, me, b.retailer_id);
+    // brought by a partner shop (its referral code, or an open lead it gave this shop): the partner earns the incentive,
+    // so the order gives no coins as well
+    const promo = await findAttribution(c, { customerId: me, phone: u.phone, sellerId: b.retailer_id, referralCode: b.referral_code ?? null, lines: lines.map((l) => ({ product_id: Number(l.p.id), qty: l.qty, price_paise: Number(l.p.price_paise) })) });
+    const coin = promo ? null : await coinSnapshot(c, me, b.retailer_id);
     const o = await exec(c, `INSERT INTO store_orders (retailer_id, customer_id, customer_name, customer_phone, channel, status, payment_method, payment_status, subtotal_paise, delivery_fee_paise, total_paise, delivery_address, lat, lng, note, owner_retailer_id, coin_earner_id, coins_per_100)
       VALUES (?,?,?,?,'online','placed',?,'pending',?,?,?,?,?,?,?,?,?,?)`, [b.retailer_id, me, u.name, u.phone, b.payment_method, subtotal, fee, subtotal + fee, b.address, b.lat ?? null, b.lng ?? null, b.note ?? null, net?.ownerId ?? null, coin?.earnerId ?? null, coin?.per100 ?? null]);
     for (const l of lines) {
@@ -295,6 +300,7 @@ customerRouter.post('/orders', asyncHandler(async (req, res) => {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, [o.insertId, l.p.id, l.p.name, l.p.unit, l.qty, l.p.price_paise, l.p.cost_paise, Number(l.p.price_paise) * l.qty, l.p.category ?? null, l.p.gst_rate_bps ?? 0, rate?.total_bps ?? null, rate?.owner_bps ?? null, coin ? (l.p.coin_eligible ? 1 : 0) : null]);
       await exec(c, "UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ? AND kind = 'product'", [l.qty, l.p.id]);          // held for this order (a service has no stock)
     }
+    if (promo) await saveAttribution(c, o.insertId, promo);
     await addStoreCustomer(c, b.retailer_id, { name: u.name, phone: u.phone, customerId: me, source: 'online' });
     return { id: o.insertId as number, total: subtotal + fee };
   });
@@ -320,6 +326,7 @@ customerRouter.post('/orders/:id/cancel', asyncHandler(async (req, res) => {
     if (row.status !== 'placed') throw new AppError(409, 'TOO_LATE', 'The store has already accepted this order. Call the store to change it.');
     for (const i of await q<any>(c, 'SELECT product_id, qty FROM store_order_items WHERE order_id = ? AND product_id IS NOT NULL', [id])) await exec(c, "UPDATE store_products SET stock_qty = stock_qty + ? WHERE id = ? AND kind = 'product'", [i.qty, i.product_id]);
     await exec(c, "UPDATE store_orders SET status = 'cancelled' WHERE id = ?", [id]);
+    await cancelAttribution(c, id);
     return row;
   });
   notifyUsers([o.retailer_id], 'Order cancelled', `Order #${id} was cancelled by the customer.`, { type: 'store_order', id });

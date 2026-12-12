@@ -20,6 +20,8 @@ import { accrueIfDue, announceAccrual, applyRefund, claimOwner } from '../networ
 import { subRetailRouter } from '../subretail/subretail.routes';
 import { promotionsRouter } from '../promotions/promotions.routes';
 import { accrueCoinsIfDue, announceCoins, applyCoinRefund, loadRules } from '../subretail/coins.service';
+import { incentivesRetailerRouter } from '../incentives/incentives.routes';
+import { accrueIncentiveIfDue, announceIncentive, applyIncentiveRefund, cancelAttribution } from '../incentives/incentive.service';
 import { parentOf, planStatus, subCount } from '../subretail/relations';
 
 /*
@@ -32,6 +34,7 @@ storeRouter.use(authenticate, requireRole('retailer'));
 storeRouter.use(occasionsRouter);
 storeRouter.use(networkRetailerRouter);   // /network/*: my customer network, earnings, dues and withdrawals
 storeRouter.use(subRetailRouter);         // /subs/*, /coins/*, /main-retailer/*: Sub Retailers and the Main Retailer's coins
+storeRouter.use(incentivesRetailerRouter); // /incentives/*: partner incentive wallet, promotion owner's incentive dues
 storeRouter.use(promotionsRouter);        // /promotions/*, /offers/*, /leads/*: promoting products through partner shops
 
 async function myStore(req: any) {
@@ -341,7 +344,10 @@ storeRouter.get('/orders/:id', asyncHandler(async (req, res) => {
   const nc = await q1<any>(pool, 'SELECT total_paise, owner_status FROM network_commissions WHERE order_id = ?', [o.id]);
   const owner = o.owner_retailer_id ? await q1<any>(pool, 'SELECT name FROM retailer_stores WHERE retailer_id = ?', [o.owner_retailer_id]) : null;
   const rates = [...new Set(items.filter((i) => i.commission_bps != null).map((i) => Number(i.commission_bps) / 100))];
+  const att = await q1<any>(pool, `SELECT a.status, a.incentive_paise, a.source, rs.name partner_shop, pi.amount_paise earned FROM order_attributions a LEFT JOIN retailer_stores rs ON rs.retailer_id = a.partner_retailer_id
+    LEFT JOIN partner_incentives pi ON pi.order_id = a.order_id WHERE a.order_id = ?`, [o.id]);
   res.json({ ...presentOrder(o, items), refunded: money(o.refunded_paise),
+    partner: att ? { shop: att.partner_shop, via: att.source, incentive: money(att.earned ?? att.incentive_paise), status: att.status } : null,
     network: o.owner_retailer_id ? { customer_of: owner?.name ?? null, commission_pct: rates, commission: nc ? money(nc.total_paise) : null, status: nc ? 'charged' : 'charged when delivered and paid' } : null });
 }));
 
@@ -353,14 +359,14 @@ storeRouter.post('/orders/:id/transition', asyncHandler(async (req, res) => {
     if (!o) throw notFound('Order');
     if (!(NEXT[o.status] ?? []).includes(to)) throw new AppError(409, 'BAD_TRANSITION', `An order that is ${o.status.replace(/_/g, ' ')} cannot become ${to.replace(/_/g, ' ')}`);
     // stock goes back when an accepted order is called off
-    if (['cancelled', 'rejected'].includes(to)) await restock(c, id);
+    if (['cancelled', 'rejected'].includes(to)) { await restock(c, id); await cancelAttribution(c, id); }
     // cash on delivery is paid when it is delivered; a UPI order is paid once the retailer sees the money
     const paid = to === 'delivered' && o.payment_method === 'cod';
     await exec(c, `UPDATE store_orders SET status = ?, payment_status = IF(?, 'paid', payment_status), upi_ref = COALESCE(?, upi_ref) WHERE id = ?`, [to, paid ? 1 : 0, upi_ref ?? null, id]);
-    if (to === 'delivered') { await accrueIfDue(c, id); await accrueCoinsIfDue(c, id); }          // network commission / coins: only once delivered AND paid
+    if (to === 'delivered') { await accrueIfDue(c, id); await accrueCoinsIfDue(c, id); await accrueIncentiveIfDue(c, id); }          // network commission / coins: only once delivered AND paid
     return o;
   });
-  if (to === 'delivered') { await announceAccrual(id); await announceCoins(id); }
+  if (to === 'delivered') { await announceAccrual(id); await announceCoins(id); await announceIncentive(id); }
   if (out.customer_id) {
     const text: Record<string, string> = { accepted: 'Your order was accepted', rejected: 'Your order was rejected', out_for_delivery: 'Your order is on its way', delivered: 'Your order was delivered', cancelled: 'Your order was cancelled' };
     notifyUsers([out.customer_id], text[to], `Order #${id}`, { type: 'customer_order', id });
@@ -377,9 +383,11 @@ storeRouter.post('/orders/:id/mark-paid', asyncHandler(async (req, res) => {
     await exec(c, "UPDATE store_orders SET payment_status = 'paid', upi_ref = COALESCE(?, upi_ref) WHERE id = ?", [upi_ref ?? null, id]);
     await accrueIfDue(c, id);
     await accrueCoinsIfDue(c, id);
+    await accrueIncentiveIfDue(c, id);
   });
   await announceAccrual(id);
   await announceCoins(id);
+  await announceIncentive(id);
   res.json({ payment_status: 'paid' });
 }));
 
@@ -403,6 +411,7 @@ storeRouter.post('/orders/:id/refund', asyncHandler(async (req, res) => {
     await exec(c, 'UPDATE store_orders SET refunded_paise = ? WHERE id = ?', [refunded, id]);
     const net = await applyRefund(c, o, refunded, r);
     await applyCoinRefund(c, o, refunded, r);
+    await applyIncentiveRefund(c, o, refunded, r);
     await audit(r, 'store.order_refund', 'store_orders', id, { amount, reason: b.reason }, c);
     return { refunded, commission: net ? net.total : null, customer: o.customer_id };
   });
