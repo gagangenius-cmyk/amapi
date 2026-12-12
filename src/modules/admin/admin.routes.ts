@@ -19,6 +19,7 @@ import { adminCatalogRouter } from '../catalog/admin.catalog.routes';
 import { adminCommissionRouter } from '../commission/commission.routes';
 import { adminNetworkRouter } from '../network/network.routes';
 import { adminIncentivesRouter } from '../incentives/incentives.routes';
+import { adminBusinessRouter } from '../business/business.routes';
 import { cleanActions, cleanGrantable, effectivePermissions, parseStaffPermissions, STAFF_ACTIONS } from '../staff/permissions';
 import { assertIdentityFree, commissionReport, dupToConflict, listDistributors } from '../staff/staff.service';
 import { adminOnboardingRouter } from '../onboarding/onboarding.routes';
@@ -29,6 +30,7 @@ adminRouter.use(authenticate, requireRole('admin'), requireTwoFactor);
 adminRouter.use(adminReportsRouter);
 adminRouter.use(adminCatalogRouter);
 adminRouter.use(adminCommissionRouter);
+adminRouter.use(adminBusinessRouter);   // /business/*: business network admin (hierarchy, listings, promotions, disputes, fraud, reports)
 adminRouter.use(adminIncentivesRouter); // /incentives/*: partner incentives (settings, ledger, dues, payouts)
 adminRouter.use(adminNetworkRouter);    // /network/*: customer network commission (rates, dues, payouts, ownership)
 adminRouter.use(adminOnboardingRouter);

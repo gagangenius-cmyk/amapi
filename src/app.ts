@@ -1,3 +1,4 @@
+import { cronRouter } from './modules/business/business.routes';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -99,6 +100,7 @@ export function createApp() {
   // public pages required by app stores (no login): privacy policy and account-deletion instructions
   app.use(legalRouter);
 
+  app.use('/api/v1/cron', cronRouter);   // scheduled jobs on serverless (Vercel cron, CRON_SECRET)
   app.use('/api/v1/auth', authRouter);
   app.use('/api/v1/distributor', distributorRouter);
   app.use('/api/v1/catalog', catalogRouter);

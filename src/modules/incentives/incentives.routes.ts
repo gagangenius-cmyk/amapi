@@ -8,7 +8,7 @@ import { idParam } from '../../utils/http';
 import { fromPaise, toPaise } from '../../utils/money';
 import { companyPayment, upiUri } from '../subscription/subscription.service';
 import { appCredit, withdrawal } from './incentive.calc';
-import { incentiveToRecover, loadIncentiveSettings, ownerIncentiveDues, partnerWallet, releaseIncentives } from './incentive.service';
+import { incentiveToRecover, loadIncentiveSettings, ownerIncentiveDues, partnerWallet, releaseIncentives, reverseIncentive } from './incentive.service';
 
 /*
  * Partner incentives (Phase 3).
@@ -28,7 +28,7 @@ const page = z.object({ limit: z.coerce.number().int().min(1).max(200).default(5
 
 const presentWallet = (w: Awaited<ReturnType<typeof partnerWallet>>) => ({
   pending: money(w.pending), available: money(w.available), withdrawable: money(w.withdrawable), to_recover: money(w.to_recover), in_payout: money(w.in_payout),
-  withdrawn: money(w.withdrawn), credited: money(w.credited), reversed: money(w.reversed), this_month: money(w.this_month), earned: money(w.earned), sales: w.sales,
+  held: money(w.held), withdrawn: money(w.withdrawn), credited: money(w.credited), reversed: money(w.reversed), this_month: money(w.this_month), earned: money(w.earned), sales: w.sales,
   open_orders: w.open_orders, open_orders_value: money(w.open_orders_value),
 });
 const presentDues = (d: Awaited<ReturnType<typeof ownerIncentiveDues>>) => ({ owed: money(d.owed), paid: money(d.paid), checking: money(d.checking), outstanding: money(d.outstanding), credit: money(d.credit) });
@@ -116,7 +116,7 @@ incentivesRetailerRouter.post('/incentives/payouts', asyncHandler(async (req, re
     await q1(c, 'SELECT id FROM users WHERE id = ? FOR UPDATE', [me]);
     if (b.kind === 'upi' && await q1(c, "SELECT id FROM incentive_payouts WHERE partner_retailer_id = ? AND status = 'requested'", [me])) throw new AppError(409, 'PAYOUT_OPEN', 'You already have a withdrawal being processed');
     const s = await loadIncentiveSettings(c);
-    const rows = await q<any>(c, "SELECT id, amount_paise FROM partner_incentives WHERE partner_retailer_id = ? AND status = 'available' AND payout_id IS NULL FOR UPDATE", [me]);
+    const rows = await q<any>(c, "SELECT id, amount_paise FROM partner_incentives WHERE partner_retailer_id = ? AND status = 'available' AND payout_id IS NULL AND held_reason IS NULL FOR UPDATE", [me]);
     const available = rows.reduce((t, r) => t + Number(r.amount_paise), 0);
     const w = withdrawal(available, await incentiveToRecover(c, me), b.kind === 'upi' ? s.min_payout_paise : 0);
     if (b.kind === 'upi' && !w.ok) throw new AppError(409, 'BELOW_MIN_PAYOUT', `You can withdraw once at least ₹${money(s.min_payout_paise)} is available (now ₹${money(w.amount)})`);
@@ -192,13 +192,11 @@ adminIncentivesRouter.post('/incentives/:id/reverse', asyncHandler(async (req, r
   const { reason } = z.object({ reason: z.string().trim().min(3).max(200) }).parse(req.body);
   const id = idParam(req);
   const row = await withTx(async (c) => {
-    const r = await q1<any>(c, 'SELECT * FROM partner_incentives WHERE id = ? FOR UPDATE', [id]);
-    if (!r) throw notFound('Incentive');
-    if (r.payout_id) throw new AppError(409, 'PAID_OUT', 'This incentive is already in a payout');
-    if (r.status === 'reversed') throw new AppError(409, 'ALREADY_REVERSED', 'Already reversed');
-    await exec(c, "UPDATE partner_incentives SET amount_paise = 0, status = 'reversed' WHERE id = ?", [id]);
-    await exec(c, 'INSERT INTO partner_incentive_events (incentive_id, kind, delta_paise, note, actor_id) VALUES (?,?,?,?,?)', [id, 'reversed', -Number(r.amount_paise), reason, req.auth!.userId]);
-    return r;
+    try {
+      const r = await reverseIncentive(c, id, reason, req.auth!.userId);
+      if (!r) throw notFound('Incentive');
+      return r;
+    } catch (e: any) { if (e?.status === 409) throw new AppError(409, e.code, e.message); throw e; }
   });
   await audit(req.auth!.userId, 'incentive.reverse', 'partner_incentives', id, { amount: row.amount_paise, reason });
   notifyUsers([Number(row.partner_retailer_id)], 'Incentive cancelled', `₹${money(row.amount_paise)}: ${reason}`, { type: 'partner_incentive' });

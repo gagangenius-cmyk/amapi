@@ -21,6 +21,7 @@ import { subRetailRouter } from '../subretail/subretail.routes';
 import { promotionsRouter } from '../promotions/promotions.routes';
 import { accrueCoinsIfDue, announceCoins, applyCoinRefund, loadRules } from '../subretail/coins.service';
 import { incentivesRetailerRouter } from '../incentives/incentives.routes';
+import { retailerDisputesRouter } from '../business/business.routes';
 import { accrueIncentiveIfDue, announceIncentive, applyIncentiveRefund, cancelAttribution } from '../incentives/incentive.service';
 import { parentOf, planStatus, subCount } from '../subretail/relations';
 
@@ -34,6 +35,7 @@ storeRouter.use(authenticate, requireRole('retailer'));
 storeRouter.use(occasionsRouter);
 storeRouter.use(networkRetailerRouter);   // /network/*: my customer network, earnings, dues and withdrawals
 storeRouter.use(subRetailRouter);         // /subs/*, /coins/*, /main-retailer/*: Sub Retailers and the Main Retailer's coins
+storeRouter.use(retailerDisputesRouter);   // /disputes: claims about a lead, sale or reward
 storeRouter.use(incentivesRetailerRouter); // /incentives/*: partner incentive wallet, promotion owner's incentive dues
 storeRouter.use(promotionsRouter);        // /promotions/*, /offers/*, /leads/*: promoting products through partner shops
 
@@ -186,6 +188,7 @@ storeRouter.put('/products/:id', asyncHandler(async (req, res) => {
   if (mrp != null && Number(mrp) < price) throw new AppError(400, 'BAD_MRP', 'The M.R.P. cannot be less than the selling price');
   const barcode = b.barcode === undefined ? cur.barcode : b.barcode;
   if (barcode && barcode !== cur.barcode && (await q1(pool, 'SELECT 1 FROM store_products WHERE retailer_id = ? AND barcode = ? AND deleted_at IS NULL AND id <> ?', [s.retailer_id, barcode, id]))) throw new AppError(409, 'BARCODE_TAKEN', 'Another product of yours already uses this barcode');
+  if (b.is_active && cur.admin_hidden_reason) throw new AppError(409, 'HIDDEN_BY_ADMIN', `AAYME took this listing down: ${cur.admin_hidden_reason}. Contact support.`);
   const pick = (k: keyof typeof b, old: unknown) => (b[k] === undefined ? old : b[k]);
   await exec(pool, `UPDATE store_products SET name=?, kind=?, coin_eligible=?, description=?, brand=?, category=?, sub_category=?, unit=?, barcode=?, sku=?, price_paise=?, mrp_paise=?, cost_paise=?, gst_rate_bps=?, stock_qty=?, image_url=?, is_active=? WHERE id = ?`, [
     pick('name', cur.name), pick('kind', cur.kind), b.coin_eligible === undefined ? cur.coin_eligible : b.coin_eligible ? 1 : 0, pick('description', cur.description), pick('brand', cur.brand), pick('category', cur.category), pick('sub_category', cur.sub_category), pick('unit', cur.unit), barcode, pick('sku', cur.sku), price, mrp, cost,

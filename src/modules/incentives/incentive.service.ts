@@ -16,6 +16,9 @@ export async function loadIncentiveSettings(c: Conn): Promise<IncentiveSettings>
   return { hold_days: Number(s?.hold_days ?? 7), min_payout_paise: Number(s?.min_payout_paise ?? 10000) };
 }
 
+/** A standing admin hold on this retailer's rewards, if any. */
+export const holdOf = async (c: Conn, retailerId: number) => ((await q1<any>(c, 'SELECT reason FROM reward_holds WHERE retailer_id = ?', [retailerId]))?.reason as string | undefined) ?? null;
+
 const txnId = () => 'PI' + crypto.randomBytes(9).toString('hex').toUpperCase();
 const money = (p: unknown) => fromPaise(Number(p ?? 0));
 
@@ -106,8 +109,8 @@ export async function accrueIncentiveIfDue(c: Conn, orderId: number): Promise<{ 
   const amount = Number(a.incentive_paise);
   if (amount <= 0) return null;
   const s = await loadIncentiveSettings(c);
-  const r = await exec(c, `INSERT INTO partner_incentives (txn_id, source, lead_id, order_id, promotion_id, partner_retailer_id, owner_retailer_id, original_paise, amount_paise, release_at)
-    VALUES (?,?,?,?,?,?,?,?,?, UTC_TIMESTAMP() + INTERVAL ? DAY)`, [txnId(), 'order', a.lead_id, orderId, a.promotion_id, a.partner_retailer_id, a.owner_retailer_id, amount, amount, s.hold_days]);
+  const r = await exec(c, `INSERT INTO partner_incentives (txn_id, source, lead_id, order_id, promotion_id, partner_retailer_id, owner_retailer_id, original_paise, amount_paise, release_at, held_reason)
+    VALUES (?,?,?,?,?,?,?,?,?, UTC_TIMESTAMP() + INTERVAL ? DAY, ?)`, [txnId(), 'order', a.lead_id, orderId, a.promotion_id, a.partner_retailer_id, a.owner_retailer_id, amount, amount, s.hold_days, await holdOf(c, Number(a.partner_retailer_id))]);
   await event(c, r.insertId, 'accrued', amount, `order #${orderId}`);
   return { partner: Number(a.partner_retailer_id), amount };
 }
@@ -117,8 +120,8 @@ export async function accrueLeadIncentive(c: Conn, lead: { id: number; promotion
   if (amount <= 0) return null;
   if (await q1(c, 'SELECT 1 FROM partner_incentives WHERE lead_id = ?', [lead.id])) return null;
   const s = await loadIncentiveSettings(c);
-  const r = await exec(c, `INSERT INTO partner_incentives (txn_id, source, lead_id, order_id, promotion_id, partner_retailer_id, owner_retailer_id, original_paise, amount_paise, release_at)
-    VALUES (?,?,?,NULL,?,?,?,?,?, UTC_TIMESTAMP() + INTERVAL ? DAY)`, [txnId(), 'lead', lead.id, lead.promotion_id, lead.partner_retailer_id, lead.owner_retailer_id, amount, amount, s.hold_days]);
+  const r = await exec(c, `INSERT INTO partner_incentives (txn_id, source, lead_id, order_id, promotion_id, partner_retailer_id, owner_retailer_id, original_paise, amount_paise, release_at, held_reason)
+    VALUES (?,?,?,NULL,?,?,?,?,?, UTC_TIMESTAMP() + INTERVAL ? DAY, ?)`, [txnId(), 'lead', lead.id, lead.promotion_id, lead.partner_retailer_id, lead.owner_retailer_id, amount, amount, s.hold_days, await holdOf(c, lead.partner_retailer_id)]);
   await event(c, r.insertId, 'accrued', amount, `lead #${lead.id}`, actor);
   return { id: r.insertId as number, amount };
 }
@@ -151,7 +154,7 @@ export async function releaseIncentives(c: Conn = pool) {
     const paid = Number((await q1<any>(c, "SELECT COALESCE(SUM(amount_paise),0) p FROM incentive_dues_payments WHERE owner_retailer_id = ? AND status = 'confirmed'", [o]))!.p);
     const all = await q<any>(c, 'SELECT id, amount_paise FROM partner_incentives WHERE owner_retailer_id = ? ORDER BY id', [o]);
     const covered = coveredFifo(all.map((r) => ({ id: Number(r.id), amount_paise: Number(r.amount_paise) })), paid);
-    const ready = await q<any>(c, "SELECT id FROM partner_incentives WHERE owner_retailer_id = ? AND status = 'pending' AND release_at <= UTC_TIMESTAMP()", [o]);
+    const ready = await q<any>(c, "SELECT id FROM partner_incentives WHERE owner_retailer_id = ? AND status = 'pending' AND release_at <= UTC_TIMESTAMP() AND held_reason IS NULL", [o]);
     for (const r of ready.filter((r) => covered.has(Number(r.id)))) {
       const u = await exec(c, "UPDATE partner_incentives SET status = 'available' WHERE id = ? AND status = 'pending'", [r.id]);
       if (u.affectedRows) await event(c, Number(r.id), 'released', 0, null);
@@ -170,7 +173,8 @@ export async function incentiveToRecover(c: Conn, partnerId: number) {
 export async function partnerWallet(c: Conn, partnerId: number) {
   const s = (await q1<any>(c, `SELECT
       COALESCE(SUM(CASE WHEN status = 'pending' THEN amount_paise END),0) pending,
-      COALESCE(SUM(CASE WHEN status = 'available' AND payout_id IS NULL THEN amount_paise END),0) available,
+      COALESCE(SUM(CASE WHEN status = 'available' AND payout_id IS NULL AND held_reason IS NULL THEN amount_paise END),0) available,
+      COALESCE(SUM(CASE WHEN held_reason IS NOT NULL AND status <> 'reversed' AND payout_id IS NULL THEN amount_paise END),0) held,
       COALESCE(SUM(original_paise - amount_paise),0) reversed,
       COALESCE(SUM(CASE WHEN created_at >= DATE_FORMAT(UTC_TIMESTAMP() + INTERVAL 330 MINUTE, '%Y-%m-01') - INTERVAL 330 MINUTE THEN amount_paise END),0) this_month,
       COALESCE(SUM(amount_paise),0) earned, COUNT(*) sales
@@ -182,7 +186,7 @@ export async function partnerWallet(c: Conn, partnerId: number) {
   const recover = await incentiveToRecover(c, partnerId);
   const available = Number(s.available);
   return {
-    pending: Number(s.pending), available, withdrawable: Math.max(0, available - recover), to_recover: recover, in_payout: Number(p.requested),
+    pending: Number(s.pending), available, held: Number(s.held), withdrawable: Math.max(0, available - recover), to_recover: recover, in_payout: Number(p.requested),
     withdrawn: Number(p.withdrawn), credited: Number(p.credited), reversed: Number(s.reversed), this_month: Number(s.this_month), earned: Number(s.earned), sales: Number(s.sales),
     open_orders: Number(open.n), open_orders_value: Number(open.v),
   };
@@ -194,4 +198,25 @@ export async function ownerIncentiveDues(c: Conn, ownerId: number) {
     FROM incentive_dues_payments WHERE owner_retailer_id = ?`, [ownerId]))!;
   const paid = Number(pay.paid);
   return { owed, paid, checking: Number(pay.checking), outstanding: Math.max(0, owed - paid), credit: Math.max(0, paid - owed) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admin corrections (disputes, fraud)
+// ---------------------------------------------------------------------------------------------
+
+/** Cancels an incentive that should not stand (before it is paid out). Returns the row as it was. */
+export async function reverseIncentive(c: Conn, id: number, reason: string, actor: number) {
+  const r = await q1<any>(c, 'SELECT * FROM partner_incentives WHERE id = ? FOR UPDATE', [id]);
+  if (!r) return null;
+  if (r.payout_id) throw Object.assign(new Error('This incentive is already in a payout'), { status: 409, code: 'PAID_OUT' });
+  if (r.status === 'reversed') throw Object.assign(new Error('Already reversed'), { status: 409, code: 'ALREADY_REVERSED' });
+  await exec(c, "UPDATE partner_incentives SET amount_paise = 0, status = 'reversed' WHERE id = ?", [id]);
+  await event(c, id, 'reversed', -Number(r.amount_paise), reason, actor);
+  return r;
+}
+
+/** Puts an incentive on hold (reason) or lifts the hold (null). */
+export async function holdIncentive(c: Conn, id: number, reason: string | null) {
+  const u = await exec(c, "UPDATE partner_incentives SET held_reason = ? WHERE id = ? AND status <> 'reversed'", [reason, id]);
+  return u.affectedRows > 0;
 }

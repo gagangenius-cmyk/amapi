@@ -57,8 +57,9 @@ export async function accrueCoinsIfDue(c: Conn, orderId: number): Promise<{ hold
   const { base, coins } = coinsFor(items.map((i) => ({ line_total_paise: Number(i.line_total_paise), coin_eligible: Number(i.coin_eligible ?? 0) })), Number(o.discount_paise), Number(o.coins_per_100));
   if (coins <= 0) return null;
   const rules = await loadRules(c, Number(o.retailer_id));
-  const r = await exec(c, `INSERT INTO coin_earnings (txn_id, order_id, parent_retailer_id, holder_retailer_id, customer_id, base_paise, original_coins, coins, release_at)
-    VALUES (?,?,?,?,?,?,?,?, UTC_TIMESTAMP() + INTERVAL ? DAY)`, [txnId('CE'), orderId, o.retailer_id, o.coin_earner_id, o.customer_id, base, coins, coins, rules.hold_days]);
+  const hold = (await q1<any>(c, 'SELECT reason FROM reward_holds WHERE retailer_id = ?', [o.coin_earner_id]))?.reason ?? null;     // an admin hold on this Sub Retailer
+  const r = await exec(c, `INSERT INTO coin_earnings (txn_id, order_id, parent_retailer_id, holder_retailer_id, customer_id, base_paise, original_coins, coins, release_at, held_reason)
+    VALUES (?,?,?,?,?,?,?,?, UTC_TIMESTAMP() + INTERVAL ? DAY, ?)`, [txnId('CE'), orderId, o.retailer_id, o.coin_earner_id, o.customer_id, base, coins, coins, rules.hold_days, hold]);
   await event(c, { parent: Number(o.retailer_id), holder: Number(o.coin_earner_id), earning: r.insertId, kind: 'earned', coins, note: `order #${orderId}` });
   return { holder: Number(o.coin_earner_id), coins };
 }
@@ -94,7 +95,7 @@ export async function settle(c: Conn, holder: number, parent: number) {
   }
   // lots past the hold period can be spent; the expiry clock starts now
   const rules = await loadRules(c, parent);
-  for (const l of await q<any>(c, "SELECT id, coins FROM coin_earnings WHERE holder_retailer_id = ? AND parent_retailer_id = ? AND status = 'pending' AND release_at <= UTC_TIMESTAMP()", [holder, parent])) {
+  for (const l of await q<any>(c, "SELECT id, coins FROM coin_earnings WHERE holder_retailer_id = ? AND parent_retailer_id = ? AND status = 'pending' AND release_at <= UTC_TIMESTAMP() AND held_reason IS NULL", [holder, parent])) {
     const u = await exec(c, `UPDATE coin_earnings SET status = 'available', expires_at = ${rules.expiry_days ? 'UTC_TIMESTAMP() + INTERVAL ? DAY' : 'NULL'} WHERE id = ? AND status = 'pending'`,
       rules.expiry_days ? [rules.expiry_days, l.id] : [l.id]);
     if (u.affectedRows) await event(c, { parent, holder, earning: Number(l.id), kind: 'released', coins: Number(l.coins) });

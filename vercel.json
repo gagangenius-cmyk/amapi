@@ -1,5 +1,22 @@
 {
-  "regions": ["sin1"],
-  "functions": { "api/index.ts": { "includeFiles": "{migrations,public}/**" } },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api" }]
+  "regions": [
+    "sin1"
+  ],
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "{migrations,public}/**"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/v1/cron/business-alerts",
+      "schedule": "30 4 * * *"
+    }
+  ]
 }

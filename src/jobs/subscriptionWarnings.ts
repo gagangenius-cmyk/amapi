@@ -1,3 +1,4 @@
+import { runBusinessAlerts } from '../modules/business/business.service';
 import { env } from '../config/env';
 import cron from 'node-cron';
 import { exec, lockName, pool, q } from '../db/pool';
@@ -92,5 +93,6 @@ export function startJobs() {
   cron.schedule('0 10 * * *', () => withLock('aymee_overdue_job', async () => { logger.info({ sent: await runOverdueReminders() }, 'overdue reminders'); }).catch((err) => logger.error({ err }, 'overdue job failed')));
   cron.schedule('15 9 * * *', () => withLock('aymee_batch_expiry_job', async () => { logger.info({ distributors: await runBatchExpiryAlerts() }, 'batch expiry alerts'); }).catch((err) => logger.error({ err }, 'batch expiry job failed')));
   cron.schedule('30 12 * * *', () => withLock('aymee_beat_job', async () => { logger.info({ sent: await runBeatReminders() }, 'beat reminders'); }).catch((err) => logger.error({ err }, 'beat reminder job failed')));
+  cron.schedule('30 10 * * *', () => withLock('aymee_business_alerts', async () => { logger.info({ sent: await runBusinessAlerts() }, 'business alerts'); }).catch((err) => logger.error({ err }, 'business alerts failed')));
   cron.schedule('0 9 * * *', () => withLock('aymee_expiry_job', runExpiryWarnings).catch((err) => logger.error({ err }, 'expiry job failed')));
 }
