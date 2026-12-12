@@ -266,7 +266,11 @@ retailerSubscriptionRouter.get('/', authenticate, requireRole('retailer'), async
   const me = req.auth!.userId;
   const cur = await currentSubscription(pool, me);
   const history = await q<any>(pool, 'SELECT id, plan_name, price_paise, starts_at, ends_at, status FROM retailer_subscriptions WHERE retailer_id = ? ORDER BY id DESC LIMIT 20', [me]);
+  // a Sub Retailer runs free on its Main Retailer's plan
+  const parent = await q1<any>(pool, 'SELECT rr.parent_retailer_id id, rs.name FROM retailer_relationships rr LEFT JOIN retailer_stores rs ON rs.retailer_id = rr.parent_retailer_id WHERE rr.child_retailer_id = ?', [me]);
+  const parentPlan = parent ? await currentSubscription(pool, Number(parent.id)) : null;
   res.json({
+    main_retailer: parent ? { name: parent.name ?? 'Main Retailer', plan_active: !!parentPlan, ends_at: parentPlan?.ends_at ?? null } : null,
     active: !!cur, current: cur ? { plan_name: cur.plan_name, ends_at: cur.ends_at, days_left: Math.max(0, Math.ceil((+new Date(cur.ends_at) - Date.now()) / 86400_000)) } : null,
     history: history.map((h) => ({ id: h.id, plan_name: h.plan_name, price: money(h.price_paise), starts_at: h.starts_at, ends_at: h.ends_at, status: h.status })),
   });

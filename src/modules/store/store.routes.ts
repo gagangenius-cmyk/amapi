@@ -17,6 +17,9 @@ import { addProductPhoto, makeProductCover, mediaPath, productImages, rawImage, 
 import { upiUri } from '../subscription/subscription.service';
 import { networkRetailerRouter } from '../network/network.routes';
 import { accrueIfDue, announceAccrual, applyRefund, claimOwner } from '../network/network.service';
+import { subRetailRouter } from '../subretail/subretail.routes';
+import { accrueCoinsIfDue, announceCoins, applyCoinRefund, loadRules } from '../subretail/coins.service';
+import { parentOf, planStatus, subCount } from '../subretail/relations';
 
 /*
  * The retailer's own online store, billing counter and books. Everything here is for a signed-in retailer.
@@ -27,6 +30,7 @@ export const storeRouter = Router();
 storeRouter.use(authenticate, requireRole('retailer'));
 storeRouter.use(occasionsRouter);
 storeRouter.use(networkRetailerRouter);   // /network/*: my customer network, earnings, dues and withdrawals
+storeRouter.use(subRetailRouter);         // /subs/*, /coins/*, /main-retailer/*: Sub Retailers and the Main Retailer's coins
 
 async function myStore(req: any) {
   const s = await ensureStore(pool, req.auth.userId);
@@ -35,7 +39,10 @@ async function myStore(req: any) {
 }
 async function liveStore(req: any) {
   const s = await myStore(req);
-  if (!(await storeLive(pool, s))) throw new AppError(402, 'STORE_NOT_ACTIVE', 'Your online store starts once you have an active AAYME subscription. Ask your distributor for a plan.');
+  if (!(await storeLive(pool, s))) {
+    if (s.is_active && (await parentOf(pool, s.retailer_id))) throw new AppError(402, 'STORE_NOT_ACTIVE', "Your store runs on your Main Retailer's AAYME plan, and it is not active right now. Ask your Main Retailer to renew it.");
+    throw new AppError(402, 'STORE_NOT_ACTIVE', 'Your online store starts once you have an active AAYME subscription. Ask your distributor for a plan.');
+  }
   return s;
 }
 const optText = (n: number) => z.string().trim().max(n).nullable().optional();
@@ -49,9 +56,21 @@ storeRouter.get('/me', asyncHandler(async (req, res) => {
   const live = await storeLive(pool, s);
   res.json({
     store: { ...presentStore(s, { live }), photos: await shopPhotos(s.retailer_id), upi_id: s.upi_id, upi_payee: s.upi_payee, open_override: s.open_override, is_active: !!s.is_active, notice_text: s.notice_text ?? null, notice_expires_at: s.notice_expires_at ? new Date(s.notice_expires_at).toISOString() : null },
-    live, qr_text: storeQrText(s.code), store_code: s.code,
+    live, qr_text: storeQrText(s.code), store_code: s.code, network: await networkInfo(s.retailer_id),
   });
 }));
+
+/** Where this shop sits in the Business Network: a Main Retailer (with Sub Retailers), a Sub Retailer, or neither yet. */
+async function networkInfo(me: number) {
+  const parent = await parentOf(pool, me);
+  const plan = await planStatus(pool, me);
+  if (parent) {
+    const p = await q1<any>(pool, 'SELECT name, code FROM retailer_stores WHERE retailer_id = ?', [parent]);
+    return { role: 'sub' as const, parent: { id: parent, name: p?.name ?? 'Main Retailer', store_code: p?.code ?? null }, sub_count: 0, coins_on: (await loadRules(pool, parent)).enabled, plan_via: plan.via };
+  }
+  const subs = await subCount(pool, me);
+  return { role: subs ? ('main' as const) : null, parent: null, sub_count: subs, coins_on: (await loadRules(pool, me)).enabled, plan_via: plan.via };
+}
 
 storeRouter.put('/me', asyncHandler(async (req, res) => {
   const b = z.object({
@@ -99,9 +118,9 @@ storeRouter.get('/dashboard', asyncHandler(async (req, res) => {
   const today = (await q1<any>(pool, `SELECT COALESCE(SUM(total_paise),0) total, COUNT(*) n FROM store_orders WHERE retailer_id = ? AND status NOT IN ('cancelled','rejected')
     AND DATE(CONVERT_TZ(created_at,'+00:00','+05:30')) = ?`, [r, todayIst()]))!;
   const products = Number((await q1<any>(pool, 'SELECT COUNT(*) n FROM store_products WHERE retailer_id = ? AND deleted_at IS NULL', [r]))!.n);
-  const low = Number((await q1<any>(pool, 'SELECT COUNT(*) n FROM store_products WHERE retailer_id = ? AND deleted_at IS NULL AND is_active = 1 AND stock_qty <= 5', [r]))!.n);
+  const low = Number((await q1<any>(pool, 'SELECT COUNT(*) n FROM store_products WHERE retailer_id = ? AND deleted_at IS NULL AND is_active = 1 AND kind = \'product\' AND stock_qty <= 5', [r]))!.n);
   res.json({ live, store_code: s.code, total_customers: customers, new_orders: fresh, total_sales: money(sold.total), orders_count: Number(sold.n), earnings: money(earn.margin),
-    today_sales: money(today.total), today_orders: Number(today.n), products, low_stock: low });
+    today_sales: money(today.total), today_orders: Number(today.n), products, low_stock: low, network: await networkInfo(r) });
 }));
 
 // ---------------------------------------------------------------------------------------------
@@ -117,6 +136,7 @@ const productBody = z.object({
   barcode: z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/, 'Barcode is 4 to 40 letters, digits or dashes').nullable().optional(), sku: optText(60),
   price: z.union([z.string(), z.number()]), mrp: z.union([z.string(), z.number()]).nullable().optional(), cost: z.union([z.string(), z.number()]).nullable().optional(),
   gst_rate_bps: z.number().int().min(0).max(2800).default(0), stock_qty: z.number().int().min(0).max(10_000_000).default(0), image_url: optText(255), is_active: z.boolean().default(true),
+  kind: z.enum(['product', 'service']).default('product'), coin_eligible: z.boolean().default(true),
 });
 
 storeRouter.get('/products', asyncHandler(async (req, res) => {
@@ -125,7 +145,7 @@ storeRouter.get('/products', asyncHandler(async (req, res) => {
   const where = ['retailer_id = ?', 'deleted_at IS NULL']; const args: unknown[] = [req.auth!.userId];
   if (qs.q) { where.push('(name LIKE ? OR brand LIKE ? OR barcode = ? OR sku LIKE ?)'); args.push(`%${qs.q}%`, `%${qs.q}%`, qs.q, `%${qs.q}%`); }
   if (qs.category) { where.push('category = ?'); args.push(qs.category); }
-  if (qs.status === 'active') where.push('is_active = 1'); else if (qs.status === 'hidden') where.push('is_active = 0'); else if (qs.status === 'low') where.push('stock_qty > 0 AND stock_qty <= 5'); else if (qs.status === 'out') where.push('stock_qty <= 0');
+  if (qs.status === 'active') where.push('is_active = 1'); else if (qs.status === 'hidden') where.push('is_active = 0'); else if (qs.status === 'low') where.push("kind = 'product' AND stock_qty > 0 AND stock_qty <= 5"); else if (qs.status === 'out') where.push("kind = 'product' AND stock_qty <= 0");
   const rows = await q<any>(pool, `SELECT * FROM store_products WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ? OFFSET ?`, [...args, qs.limit, qs.offset]);
   const cats = await q<any>(pool, 'SELECT DISTINCT category FROM store_products WHERE retailer_id = ? AND deleted_at IS NULL AND category IS NOT NULL ORDER BY category', [req.auth!.userId]);
   res.json({ products: await withPhotos(rows), categories: cats.map((c) => c.category) });
@@ -144,8 +164,8 @@ storeRouter.post('/products', asyncHandler(async (req, res) => {
   if (price <= 0) throw new AppError(400, 'BAD_PRICE', 'Price must be more than zero');
   if (mrp != null && mrp < price) throw new AppError(400, 'BAD_MRP', 'The M.R.P. cannot be less than the selling price');
   if (b.barcode && (await q1(pool, 'SELECT 1 FROM store_products WHERE retailer_id = ? AND barcode = ? AND deleted_at IS NULL', [s.retailer_id, b.barcode]))) throw new AppError(409, 'BARCODE_TAKEN', 'Another product of yours already uses this barcode');
-  const r = await exec(pool, `INSERT INTO store_products (retailer_id, name, description, brand, category, sub_category, unit, barcode, sku, price_paise, mrp_paise, cost_paise, gst_rate_bps, stock_qty, image_url, is_active)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [s.retailer_id, b.name, b.description ?? null, b.brand ?? null, b.category ?? null, b.sub_category ?? null, b.unit, b.barcode ?? null, b.sku ?? null, price, mrp, cost, b.gst_rate_bps, b.stock_qty, b.image_url ?? null, b.is_active ? 1 : 0]);
+  const r = await exec(pool, `INSERT INTO store_products (retailer_id, name, kind, description, brand, category, sub_category, unit, barcode, sku, price_paise, mrp_paise, cost_paise, gst_rate_bps, stock_qty, image_url, is_active, coin_eligible)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [s.retailer_id, b.name, b.kind, b.description ?? null, b.brand ?? null, b.category ?? null, b.sub_category ?? null, b.unit, b.barcode ?? null, b.sku ?? null, price, mrp, cost, b.gst_rate_bps, b.kind === 'service' ? 0 : b.stock_qty, b.image_url ?? null, b.is_active ? 1 : 0, b.coin_eligible ? 1 : 0]);
   res.status(201).json((await withPhotos([(await q1<any>(pool, 'SELECT * FROM store_products WHERE id = ?', [r.insertId]))!]))[0]);
 }));
 
@@ -162,8 +182,8 @@ storeRouter.put('/products/:id', asyncHandler(async (req, res) => {
   const barcode = b.barcode === undefined ? cur.barcode : b.barcode;
   if (barcode && barcode !== cur.barcode && (await q1(pool, 'SELECT 1 FROM store_products WHERE retailer_id = ? AND barcode = ? AND deleted_at IS NULL AND id <> ?', [s.retailer_id, barcode, id]))) throw new AppError(409, 'BARCODE_TAKEN', 'Another product of yours already uses this barcode');
   const pick = (k: keyof typeof b, old: unknown) => (b[k] === undefined ? old : b[k]);
-  await exec(pool, `UPDATE store_products SET name=?, description=?, brand=?, category=?, sub_category=?, unit=?, barcode=?, sku=?, price_paise=?, mrp_paise=?, cost_paise=?, gst_rate_bps=?, stock_qty=?, image_url=?, is_active=? WHERE id = ?`, [
-    pick('name', cur.name), pick('description', cur.description), pick('brand', cur.brand), pick('category', cur.category), pick('sub_category', cur.sub_category), pick('unit', cur.unit), barcode, pick('sku', cur.sku), price, mrp, cost,
+  await exec(pool, `UPDATE store_products SET name=?, kind=?, coin_eligible=?, description=?, brand=?, category=?, sub_category=?, unit=?, barcode=?, sku=?, price_paise=?, mrp_paise=?, cost_paise=?, gst_rate_bps=?, stock_qty=?, image_url=?, is_active=? WHERE id = ?`, [
+    pick('name', cur.name), pick('kind', cur.kind), b.coin_eligible === undefined ? cur.coin_eligible : b.coin_eligible ? 1 : 0, pick('description', cur.description), pick('brand', cur.brand), pick('category', cur.category), pick('sub_category', cur.sub_category), pick('unit', cur.unit), barcode, pick('sku', cur.sku), price, mrp, cost,
     pick('gst_rate_bps', cur.gst_rate_bps), pick('stock_qty', cur.stock_qty), pick('image_url', cur.image_url), b.is_active === undefined ? cur.is_active : b.is_active ? 1 : 0, id]);
   const fresh = (await q1<any>(pool, 'SELECT * FROM store_products WHERE id = ?', [id]))!;
   res.json((await withPhotos([fresh]))[0]);
@@ -335,10 +355,10 @@ storeRouter.post('/orders/:id/transition', asyncHandler(async (req, res) => {
     // cash on delivery is paid when it is delivered; a UPI order is paid once the retailer sees the money
     const paid = to === 'delivered' && o.payment_method === 'cod';
     await exec(c, `UPDATE store_orders SET status = ?, payment_status = IF(?, 'paid', payment_status), upi_ref = COALESCE(?, upi_ref) WHERE id = ?`, [to, paid ? 1 : 0, upi_ref ?? null, id]);
-    if (to === 'delivered') await accrueIfDue(c, id);          // network commission: only once delivered AND paid
+    if (to === 'delivered') { await accrueIfDue(c, id); await accrueCoinsIfDue(c, id); }          // network commission / coins: only once delivered AND paid
     return o;
   });
-  if (to === 'delivered') await announceAccrual(id);
+  if (to === 'delivered') { await announceAccrual(id); await announceCoins(id); }
   if (out.customer_id) {
     const text: Record<string, string> = { accepted: 'Your order was accepted', rejected: 'Your order was rejected', out_for_delivery: 'Your order is on its way', delivered: 'Your order was delivered', cancelled: 'Your order was cancelled' };
     notifyUsers([out.customer_id], text[to], `Order #${id}`, { type: 'customer_order', id });
@@ -354,8 +374,10 @@ storeRouter.post('/orders/:id/mark-paid', asyncHandler(async (req, res) => {
     if (!o) throw notFound('Order');
     await exec(c, "UPDATE store_orders SET payment_status = 'paid', upi_ref = COALESCE(?, upi_ref) WHERE id = ?", [upi_ref ?? null, id]);
     await accrueIfDue(c, id);
+    await accrueCoinsIfDue(c, id);
   });
   await announceAccrual(id);
+  await announceCoins(id);
   res.json({ payment_status: 'paid' });
 }));
 
@@ -378,6 +400,7 @@ storeRouter.post('/orders/:id/refund', asyncHandler(async (req, res) => {
     const refunded = Number(o.refunded_paise) + amount;
     await exec(c, 'UPDATE store_orders SET refunded_paise = ? WHERE id = ?', [refunded, id]);
     const net = await applyRefund(c, o, refunded, r);
+    await applyCoinRefund(c, o, refunded, r);
     await audit(r, 'store.order_refund', 'store_orders', id, { amount, reason: b.reason }, c);
     return { refunded, commission: net ? net.total : null, customer: o.customer_id };
   });
@@ -387,7 +410,7 @@ storeRouter.post('/orders/:id/refund', asyncHandler(async (req, res) => {
 
 async function restock(c: Conn, orderId: number) {
   const items = await q<any>(c, 'SELECT product_id, qty FROM store_order_items WHERE order_id = ? AND product_id IS NOT NULL', [orderId]);
-  for (const i of items) await exec(c, 'UPDATE store_products SET stock_qty = stock_qty + ? WHERE id = ?', [i.qty, i.product_id]);
+  for (const i of items) await exec(c, "UPDATE store_products SET stock_qty = stock_qty + ? WHERE id = ? AND kind = 'product'", [i.qty, i.product_id]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -412,7 +435,7 @@ storeRouter.post('/pos/bills', asyncHandler(async (req, res) => {
       const p = i.product_id ? await q1<any>(c, 'SELECT * FROM store_products WHERE id = ? AND retailer_id = ? AND deleted_at IS NULL FOR UPDATE', [i.product_id, s.retailer_id])
         : await q1<any>(c, 'SELECT * FROM store_products WHERE barcode = ? AND retailer_id = ? AND deleted_at IS NULL FOR UPDATE', [i.barcode, s.retailer_id]);
       if (!p) throw new AppError(404, 'PRODUCT_NOT_FOUND', `No product ${i.barcode ? `with barcode ${i.barcode}` : `#${i.product_id}`} in your store`);
-      if (Number(p.stock_qty) < i.qty) throw new AppError(409, 'OUT_OF_STOCK', `${p.name}: only ${p.stock_qty} in stock`);
+      if (p.kind !== 'service' && Number(p.stock_qty) < i.qty) throw new AppError(409, 'OUT_OF_STOCK', `${p.name}: only ${p.stock_qty} in stock`);
       lines.push({ p, qty: i.qty, unit: i.price === undefined ? Number(p.price_paise) : toPaise(i.price) });
     }
     const subtotal = lines.reduce((t, l) => t + l.unit * l.qty, 0);
@@ -424,7 +447,7 @@ storeRouter.post('/pos/bills', asyncHandler(async (req, res) => {
       VALUES (?,?,?,'counter',?,?,'delivered',?,?,?,?,?,?,?)`, [s.retailer_id, b.customer_name ?? null, b.customer_phone ?? null, billNo, seq, b.payment_mode, b.paid ? 'paid' : 'pending', subtotal, discount, total, b.note ?? null, b.upi_ref ?? null]);
     for (const l of lines) {
       await exec(c, 'INSERT INTO store_order_items (order_id, product_id, name, unit, qty, unit_price_paise, cost_paise, line_total_paise) VALUES (?,?,?,?,?,?,?,?)', [o.insertId, l.p.id, l.p.name, l.p.unit, l.qty, l.unit, l.p.cost_paise, l.unit * l.qty]);
-      await exec(c, 'UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ?', [l.qty, l.p.id]);
+      await exec(c, "UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ? AND kind = 'product'", [l.qty, l.p.id]);
     }
     if (b.customer_phone) await addStoreCustomer(c, s.retailer_id, { name: b.customer_name ?? 'Customer', phone: b.customer_phone, source: 'counter' });
     return { id: o.insertId as number, total, billNo };

@@ -1,7 +1,7 @@
 import { Conn, exec, pool, q, q1 } from '../../db/pool';
 import { notifyUsers } from '../../services/notify';
 import { fromPaise } from '../../utils/money';
-import { currentSubscription } from '../retailerSales/retailerSales.routes';
+import { parentOf, planActive } from '../subretail/relations';
 import { afterRefund, coveredByPayments, Rate, rateFor, splitOrder } from './network.calc';
 
 /*
@@ -56,6 +56,8 @@ export async function orderSnapshot(c: Conn, customerId: number, sellerId: numbe
   if (!s.enabled) return null;
   const owner = await ownerOf(c, customerId);
   if (!owner || Number(owner) === Number(sellerId)) return null;
+  // a Sub Retailer's customer buying from its own Main Retailer earns the Sub Retailer coins instead (subretail/coins.service.ts)
+  if ((await parentOf(c, Number(owner))) === Number(sellerId)) return null;
   const rates = await loadRates(c);
   return { ownerId: Number(owner), rateOf: (category: string | null) => rateFor(category, rates, { total_bps: s.total_bps, owner_bps: s.owner_bps }) };
 }
@@ -80,8 +82,8 @@ export async function accrueIfDue(c: Conn, orderId: number): Promise<{ id: numbe
   const s = await loadSettings(c);
   const split = splitOrder(items.map((i) => ({ line_total_paise: Number(i.line_total_paise), gst_rate_bps: i.gst_rate_bps == null ? null : Number(i.gst_rate_bps), commission_bps: i.commission_bps == null ? null : Number(i.commission_bps), owner_bps: i.owner_bps == null ? null : Number(i.owner_bps) })), Number(o.discount_paise));
   if (split.total <= 0 || split.base < s.min_order_paise) return null;
-  // the owner earns only while their own AAYME subscription is active; otherwise the seller is not charged the owner's part
-  const ownerActive = !!(await currentSubscription(c, Number(o.owner_retailer_id)));
+  // the owner earns only while their AAYME plan is on (a Sub Retailer's comes from its Main Retailer); otherwise the seller is not charged the owner's part
+  const ownerActive = await planActive(c, Number(o.owner_retailer_id));
   const owner = ownerActive ? split.owner : 0;
   const total = ownerActive ? split.total : split.company;
   if (total <= 0) return null;

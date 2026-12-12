@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { Conn, exec, pool, q1 } from '../../db/pool';
 import { fromPaise } from '../../utils/money';
-import { currentSubscription } from '../retailerSales/retailerSales.routes';
+import { planActive } from '../subretail/relations';
 
 export const PLAY_STORE_URL = process.env.PLAY_STORE_URL ?? 'https://play.google.com/store/apps/details?id=com.aayme.b2b';
 
@@ -35,10 +35,10 @@ export async function ensureStore(c: Conn, retailerId: number) {
   return s;
 }
 
-/** A store is live while its retailer holds an active AAYME subscription and has not switched it off. */
+/** A store is live while its retailer's AAYME plan is on (their own, or for a Sub Retailer their Main Retailer's) and they have not switched it off. */
 export async function storeLive(c: Conn, store: { retailer_id: number; is_active: number }): Promise<boolean> {
   if (!store.is_active) return false;
-  return !!(await currentSubscription(c, store.retailer_id));
+  return planActive(c, store.retailer_id);
 }
 
 /** Open now: the manual switch if set, else the opening hours (Indian time); a store with no hours set counts as open. */
@@ -76,10 +76,10 @@ export function presentStore(s: any, opts: { distance?: number | null; live?: bo
 }
 
 export const presentProduct = (p: any) => ({
-  id: p.id, name: p.name, description: p.description, brand: p.brand, category: p.category, sub_category: p.sub_category ?? null, unit: p.unit, barcode: p.barcode, sku: p.sku,
+  id: p.id, name: p.name, kind: p.kind ?? 'product', coin_eligible: p.coin_eligible == null ? true : !!Number(p.coin_eligible), description: p.description, brand: p.brand, category: p.category, sub_category: p.sub_category ?? null, unit: p.unit, barcode: p.barcode, sku: p.sku,
   price: money(p.price_paise), mrp: p.mrp_paise == null ? null : money(p.mrp_paise), gst_rate_bps: p.gst_rate_bps,
   discount_pct: p.mrp_paise && Number(p.mrp_paise) > Number(p.price_paise) ? Math.round(((Number(p.mrp_paise) - Number(p.price_paise)) / Number(p.mrp_paise)) * 100) : 0,
-  stock_qty: Number(p.stock_qty), in_stock: Number(p.stock_qty) > 0, image_url: p.image_url, is_active: !!p.is_active, imported: !!p.source_product_id,
+  stock_qty: Number(p.stock_qty), in_stock: p.kind === 'service' || Number(p.stock_qty) > 0, image_url: p.image_url, is_active: !!p.is_active, imported: !!p.source_product_id,
 });
 
 export const presentOrder = (o: any, items?: any[]) => ({

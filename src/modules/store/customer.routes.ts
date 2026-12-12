@@ -9,6 +9,7 @@ import { idParam } from '../../utils/http';
 import { toPaise } from '../../utils/money';
 import { issueTokens } from '../auth/auth.routes';
 import { claimOwner, orderSnapshot, ownerOnSignup } from '../network/network.service';
+import { coinSnapshot } from '../subretail/coins.service';
 import { shopPhotos } from './photos';
 import { addStoreCustomer, codeFromQr, distanceKm, money, openNow, presentOrder, presentProduct, presentStore, storeLive, storeQrText } from './store.service';
 import { upiUri } from '../subscription/subscription.service';
@@ -126,7 +127,7 @@ customerRouter.get('/search', asyncHandler(async (req, res) => {
   const stores = (await liveStores(w, { q: qs.q, limit: 20 }));
   const ids = stores.map((x) => x.s.retailer_id);
   const l = `%${qs.q}%`;
-  const products = ids.length ? await q<any>(pool, 'SELECT * FROM store_products WHERE retailer_id IN (?) AND deleted_at IS NULL AND is_active = 1 AND (name LIKE ? OR brand LIKE ?) ORDER BY (stock_qty > 0) DESC LIMIT 40', [ids, l, l]) : [];
+  const products = ids.length ? await q<any>(pool, 'SELECT * FROM store_products WHERE retailer_id IN (?) AND deleted_at IS NULL AND is_active = 1 AND (name LIKE ? OR brand LIKE ?) ORDER BY (stock_qty > 0 OR kind = \'service\') DESC LIMIT 40', [ids, l, l]) : [];
   const nameOf = new Map(stores.map((x) => [x.s.retailer_id, x.s.name]));
   res.json({ stores: stores.filter((x) => x.s.name.toLowerCase().includes(qs.q.toLowerCase()) || x.s.address?.toLowerCase().includes(qs.q.toLowerCase())).map(storeCard),
     products: products.map((p) => ({ ...presentProduct(p), store_id: p.retailer_id, store_name: nameOf.get(p.retailer_id) })) });
@@ -138,7 +139,7 @@ const liveIds = async (req: any, qs: { lat?: number; lng?: number }) => {
   const stores = await liveStores(await whereOf(req, qs), { limit: NEAR_STORES });
   return { ids: stores.map((x) => x.s.retailer_id as number), names: new Map<number, string>(stores.map((x) => [x.s.retailer_id as number, x.s.name as string])) };
 };
-const withStore = (names: Map<number, string>) => (p: any) => { const o = presentProduct(p); return { ...o, stock_qty: Math.min(o.stock_qty, 20), store_id: p.retailer_id, store_name: names.get(p.retailer_id) }; };
+const withStore = (names: Map<number, string>) => (p: any) => { const o = presentProduct(p); return { ...o, stock_qty: (o.kind === 'service' ? 20 : Math.min(o.stock_qty, 20)), store_id: p.retailer_id, store_name: names.get(p.retailer_id) }; };
 
 /** The menu (every category with its sub-categories) and a row of products for the busiest categories. */
 customerRouter.get('/catalog', asyncHandler(async (req, res) => {
@@ -153,13 +154,13 @@ customerRouter.get('/catalog', asyncHandler(async (req, res) => {
   const categories = [...by.values()].sort((a, b) => b.products - a.products).map((c) => ({ ...c, sub_categories: c.sub_categories.sort((a, b) => b.products - a.products) }));
   const rails = [];
   for (const c of categories.slice(0, 6)) {
-    const ps = await q<any>(pool, 'SELECT * FROM store_products WHERE retailer_id IN (?) AND deleted_at IS NULL AND is_active = 1 AND category = ? ORDER BY (stock_qty > 0) DESC, (mrp_paise > price_paise) DESC, id DESC LIMIT 10', [ids, c.name]);
+    const ps = await q<any>(pool, 'SELECT * FROM store_products WHERE retailer_id IN (?) AND deleted_at IS NULL AND is_active = 1 AND category = ? ORDER BY (stock_qty > 0 OR kind = \'service\') DESC, (mrp_paise > price_paise) DESC, id DESC LIMIT 10', [ids, c.name]);
     rails.push({ category: c.name, products: ps.map(withStore(names)) });
   }
   res.json({ categories, rails });
 }));
 
-const SORTS: Record<string, string> = { relevance: '(stock_qty > 0) DESC, id DESC', price_asc: 'price_paise ASC', price_desc: 'price_paise DESC', discount: '(CASE WHEN mrp_paise > price_paise THEN (mrp_paise - price_paise) / mrp_paise ELSE 0 END) DESC', newest: 'id DESC' };
+const SORTS: Record<string, string> = { relevance: "(stock_qty > 0 OR kind = 'service') DESC, id DESC", price_asc: 'price_paise ASC', price_desc: 'price_paise DESC', discount: '(CASE WHEN mrp_paise > price_paise THEN (mrp_paise - price_paise) / mrp_paise ELSE 0 END) DESC', newest: 'id DESC' };
 
 /** Products of a category (and sub-category) with filters: brand, price range, in stock, sort. Also the facets to build the filter bar from. */
 customerRouter.get('/products', asyncHandler(async (req, res) => {
@@ -179,7 +180,7 @@ customerRouter.get('/products', asyncHandler(async (req, res) => {
   if (qs.brand) { where.push('brand = ?'); args.push(qs.brand); }
   if (qs.min_price != null) { where.push('price_paise >= ?'); args.push(toPaise(qs.min_price)); }
   if (qs.max_price != null) { where.push('price_paise <= ?'); args.push(toPaise(qs.max_price)); }
-  if (qs.in_stock === '1') where.push('stock_qty > 0');
+  if (qs.in_stock === '1') where.push("(stock_qty > 0 OR kind = 'service')");
   const rows = await q<any>(pool, `SELECT * FROM store_products WHERE ${where.join(' AND ')} ORDER BY ${SORTS[qs.sort]}, id LIMIT ? OFFSET ?`, [...args, qs.limit, qs.offset]);
   const total = Number((await q1<any>(pool, `SELECT COUNT(*) n FROM store_products WHERE ${where.join(' AND ')}`, args))!.n);
   const subs = await q<any>(pool, `SELECT sub_category name, COUNT(*) n FROM store_products WHERE ${base.join(' AND ')} AND sub_category IS NOT NULL GROUP BY sub_category ORDER BY n DESC`, bargs);
@@ -222,8 +223,8 @@ customerRouter.get('/stores/:id/products', asyncHandler(async (req, res) => {
   const where = ['retailer_id = ?', 'deleted_at IS NULL', 'is_active = 1']; const args: unknown[] = [id];
   if (qs.q) { where.push('(name LIKE ? OR brand LIKE ?)'); args.push(`%${qs.q}%`, `%${qs.q}%`); }
   if (qs.category) { where.push('category = ?'); args.push(qs.category); }
-  const rows = await q<any>(pool, `SELECT * FROM store_products WHERE ${where.join(' AND ')} ORDER BY (stock_qty > 0) DESC, category, name LIMIT ? OFFSET ?`, [...args, qs.limit, qs.offset]);
-  res.json({ products: rows.map((p) => { const o = presentProduct(p); return { ...o, stock_qty: Math.min(o.stock_qty, 20) }; }) });     // the exact stock stays private
+  const rows = await q<any>(pool, `SELECT * FROM store_products WHERE ${where.join(' AND ')} ORDER BY (stock_qty > 0 OR kind = 'service') DESC, category, name LIMIT ? OFFSET ?`, [...args, qs.limit, qs.offset]);
+  res.json({ products: rows.map((p) => { const o = presentProduct(p); return { ...o, stock_qty: (o.kind === 'service' ? 20 : Math.min(o.stock_qty, 20)) }; }) });     // the exact stock stays private
 }));
 
 // Scanning a store's QR code: the store opens, and the customer joins its customer list (once).
@@ -270,7 +271,7 @@ customerRouter.post('/orders', asyncHandler(async (req, res) => {
     for (const i of b.items) {
       const p = await q1<any>(c, 'SELECT * FROM store_products WHERE id = ? AND retailer_id = ? AND deleted_at IS NULL AND is_active = 1 FOR UPDATE', [i.product_id, b.retailer_id]);
       if (!p) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'One of the products is no longer sold here');
-      if (Number(p.stock_qty) < i.qty) throw new AppError(409, 'OUT_OF_STOCK', `${p.name}: only ${p.stock_qty} left`);
+      if (p.kind !== 'service' && Number(p.stock_qty) < i.qty) throw new AppError(409, 'OUT_OF_STOCK', `${p.name}: only ${p.stock_qty} left`);
       lines.push({ p, qty: i.qty });
     }
     const subtotal = lines.reduce((t, l) => t + Number(l.p.price_paise) * l.qty, 0);
@@ -279,13 +280,15 @@ customerRouter.post('/orders', asyncHandler(async (req, res) => {
     const fee = free ? 0 : Number(s.delivery_fee_paise);
     // a customer owned by another retailer makes this a network order: the owner and the rates are fixed now, at placement
     const net = await orderSnapshot(c, me, b.retailer_id);
-    const o = await exec(c, `INSERT INTO store_orders (retailer_id, customer_id, customer_name, customer_phone, channel, status, payment_method, payment_status, subtotal_paise, delivery_fee_paise, total_paise, delivery_address, lat, lng, note, owner_retailer_id)
-      VALUES (?,?,?,?,'online','placed',?,'pending',?,?,?,?,?,?,?,?)`, [b.retailer_id, me, u.name, u.phone, b.payment_method, subtotal, fee, subtotal + fee, b.address, b.lat ?? null, b.lng ?? null, b.note ?? null, net?.ownerId ?? null]);
+    // a customer of one of this shop's Sub Retailers: that Sub Retailer earns coins instead, at the rate fixed now
+    const coin = await coinSnapshot(c, me, b.retailer_id);
+    const o = await exec(c, `INSERT INTO store_orders (retailer_id, customer_id, customer_name, customer_phone, channel, status, payment_method, payment_status, subtotal_paise, delivery_fee_paise, total_paise, delivery_address, lat, lng, note, owner_retailer_id, coin_earner_id, coins_per_100)
+      VALUES (?,?,?,?,'online','placed',?,'pending',?,?,?,?,?,?,?,?,?,?)`, [b.retailer_id, me, u.name, u.phone, b.payment_method, subtotal, fee, subtotal + fee, b.address, b.lat ?? null, b.lng ?? null, b.note ?? null, net?.ownerId ?? null, coin?.earnerId ?? null, coin?.per100 ?? null]);
     for (const l of lines) {
       const rate = net ? net.rateOf(l.p.category) : null;
-      await exec(c, `INSERT INTO store_order_items (order_id, product_id, name, unit, qty, unit_price_paise, cost_paise, line_total_paise, category, gst_rate_bps, commission_bps, owner_bps)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, [o.insertId, l.p.id, l.p.name, l.p.unit, l.qty, l.p.price_paise, l.p.cost_paise, Number(l.p.price_paise) * l.qty, l.p.category ?? null, l.p.gst_rate_bps ?? 0, rate?.total_bps ?? null, rate?.owner_bps ?? null]);
-      await exec(c, 'UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ?', [l.qty, l.p.id]);          // held for this order
+      await exec(c, `INSERT INTO store_order_items (order_id, product_id, name, unit, qty, unit_price_paise, cost_paise, line_total_paise, category, gst_rate_bps, commission_bps, owner_bps, coin_eligible)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, [o.insertId, l.p.id, l.p.name, l.p.unit, l.qty, l.p.price_paise, l.p.cost_paise, Number(l.p.price_paise) * l.qty, l.p.category ?? null, l.p.gst_rate_bps ?? 0, rate?.total_bps ?? null, rate?.owner_bps ?? null, coin ? (l.p.coin_eligible ? 1 : 0) : null]);
+      await exec(c, "UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ? AND kind = 'product'", [l.qty, l.p.id]);          // held for this order (a service has no stock)
     }
     await addStoreCustomer(c, b.retailer_id, { name: u.name, phone: u.phone, customerId: me, source: 'online' });
     return { id: o.insertId as number, total: subtotal + fee };
@@ -310,7 +313,7 @@ customerRouter.post('/orders/:id/cancel', asyncHandler(async (req, res) => {
     const row = await q1<any>(c, 'SELECT * FROM store_orders WHERE id = ? AND customer_id = ? FOR UPDATE', [id, req.auth!.userId]);
     if (!row) throw notFound('Order');
     if (row.status !== 'placed') throw new AppError(409, 'TOO_LATE', 'The store has already accepted this order. Call the store to change it.');
-    for (const i of await q<any>(c, 'SELECT product_id, qty FROM store_order_items WHERE order_id = ? AND product_id IS NOT NULL', [id])) await exec(c, 'UPDATE store_products SET stock_qty = stock_qty + ? WHERE id = ?', [i.qty, i.product_id]);
+    for (const i of await q<any>(c, 'SELECT product_id, qty FROM store_order_items WHERE order_id = ? AND product_id IS NOT NULL', [id])) await exec(c, "UPDATE store_products SET stock_qty = stock_qty + ? WHERE id = ? AND kind = 'product'", [i.qty, i.product_id]);
     await exec(c, "UPDATE store_orders SET status = 'cancelled' WHERE id = ?", [id]);
     return row;
   });
