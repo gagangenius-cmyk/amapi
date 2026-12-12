@@ -18,6 +18,7 @@ import { upiUri } from '../subscription/subscription.service';
 import { networkRetailerRouter } from '../network/network.routes';
 import { accrueIfDue, announceAccrual, applyRefund, claimOwner } from '../network/network.service';
 import { subRetailRouter } from '../subretail/subretail.routes';
+import { promotionsRouter } from '../promotions/promotions.routes';
 import { accrueCoinsIfDue, announceCoins, applyCoinRefund, loadRules } from '../subretail/coins.service';
 import { parentOf, planStatus, subCount } from '../subretail/relations';
 
@@ -31,6 +32,7 @@ storeRouter.use(authenticate, requireRole('retailer'));
 storeRouter.use(occasionsRouter);
 storeRouter.use(networkRetailerRouter);   // /network/*: my customer network, earnings, dues and withdrawals
 storeRouter.use(subRetailRouter);         // /subs/*, /coins/*, /main-retailer/*: Sub Retailers and the Main Retailer's coins
+storeRouter.use(promotionsRouter);        // /promotions/*, /offers/*, /leads/*: promoting products through partner shops
 
 async function myStore(req: any) {
   const s = await ensureStore(pool, req.auth.userId);

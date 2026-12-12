@@ -10,6 +10,8 @@ import { toPaise } from '../../utils/money';
 import { issueTokens } from '../auth/auth.routes';
 import { claimOwner, orderSnapshot, ownerOnSignup } from '../network/network.service';
 import { coinSnapshot } from '../subretail/coins.service';
+import { customerPromoRouter } from '../promotions/promotions.routes';
+import { codeFromReferral } from '../promotions/promo.calc';
 import { shopPhotos } from './photos';
 import { addStoreCustomer, codeFromQr, distanceKm, money, openNow, presentOrder, presentProduct, presentStore, storeLive, storeQrText } from './store.service';
 import { upiUri } from '../subscription/subscription.service';
@@ -230,6 +232,9 @@ customerRouter.get('/stores/:id/products', asyncHandler(async (req, res) => {
 // Scanning a store's QR code: the store opens, and the customer joins its customer list (once).
 customerRouter.post('/scan', asyncHandler(async (req, res) => {
   const b = z.object({ code: z.string().trim().min(1).max(300), ...coords.shape }).parse(req.body);
+  // a partner shop's referral QR opens that offer instead (customer/promo/:code)
+  const ref = codeFromReferral(b.code);
+  if (ref) return void res.json({ type: 'promotion', referral_code: ref });
   const code = codeFromQr(b.code);
   if (!code) throw new AppError(400, 'NOT_A_STORE_CODE', 'This is not an AAYME store code');
   const s = await q1<any>(pool, 'SELECT * FROM retailer_stores WHERE code = ?', [code]);
@@ -320,5 +325,7 @@ customerRouter.post('/orders/:id/cancel', asyncHandler(async (req, res) => {
   notifyUsers([o.retailer_id], 'Order cancelled', `Order #${id} was cancelled by the customer.`, { type: 'store_order', id });
   res.json({ status: 'cancelled' });
 }));
+
+customerRouter.use(customerPromoRouter);     // /promo/:code: an offer a partner shop shared
 
 export { currentSubscription, toPaise };
